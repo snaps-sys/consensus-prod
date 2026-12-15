@@ -25,6 +25,6 @@ T(k) = sum(j < k) ED_j + sum(j >= k) ES_j + D_(k-1) / B + RTT + C_broker
 
 k* = argmin_k [ T(k) + p_fail * (C_broker + D_(k-1) / B) ]
 
-`p_fail` = worker failure probability tracked in state machine; `B` = runtime link bandwidth per worker. high `p_fail` or low `B` pushes `k*` toward smaller `D_(k-1)`. localhost UDS `B` high enough that `D_(k-1) / B` hides under `C_broker`, so experiment throttles/simulates `B` to expose term.
+`p_fail` = leader-local worker failure estimate (EWMA from RPC outcomes); `B` = leader-local bandwidth estimate per worker from `bytes / transfer_us`. both live in broker RAM + trace and reset on leadership move; chosen `cut_k` commits in `ClaimJob`. high `p_fail` or low `B` pushes `k*` toward smaller `D_(k-1)`. localhost UDS `B` high enough that `D_(k-1) / B` hides under `C_broker`, so experiment throttles/simulates `B` to expose term.
 
 limits: paper assumes fixed compute resources + stable or piecewise stationary bandwidth trace. our worker failure term is simple expected retry cost; real retry may skip `PART_FIRST` when activation buffered. early stages run both workers on same machine/host, so link model simulated. moving last layers to phone later restores real device-edge link and needs phone latency profiling + mobile bandwidth model.
