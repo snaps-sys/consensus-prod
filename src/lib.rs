@@ -6,5 +6,6 @@
 pub mod consensus;
 pub mod error;
 pub mod id;
+pub mod inference;
 pub mod state;
 pub mod types;
