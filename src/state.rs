@@ -1,7 +1,7 @@
 use crate::id::{IncidentId, JobId, RequestId};
 use crate::types::{
-    AckCallback, ClaimJob, CompleteJob, FailJob, Failure, InferenceResult, LeaseToken, Outcome,
-    SubmitJob,
+    AckCallback, ClaimJob, CompleteJob, FailJob, Failure, InferenceResult, KCut, LeaseToken,
+    Outcome, SubmitJob, Workers,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,7 +37,11 @@ pub enum Log {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobPhase {
     Pending,
-    Leased { token: LeaseToken },
+    Leased {
+        token: LeaseToken,
+        workers: Workers,
+        cut_k: KCut,
+    },
     AwaitingAck(Outcome),
     Done(InferenceResult),
     Failed(Failure),

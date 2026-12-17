@@ -1,5 +1,8 @@
 use crate::id::{IncidentId, JobId, LogIndex, Term};
-use std::path::PathBuf;
+use std::{
+    num::NonZeroU16,
+    path::PathBuf,
+};
 
 /// context of the command's own log entry; supplied by raft, never carried in the command payload.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -18,6 +21,19 @@ impl EntryContext {
     pub fn log_index(self) -> LogIndex {
         self.log_index
     }
+}
+
+/// workers assigned to the claim: `a` runs `PART_FIRST` or full model, `b` runs `PART_SECOND`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Workers {
+    a: Option<NonZeroU16>,
+    b: Option<NonZeroU16>,
+}
+
+/// chosen cut `k*`, legal against `cuts.csv`; 0 means full model on one worker.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct KCut {
+    layer: u64,
 }
 
 /// terminal inference result; decides which callback payload is sent.
@@ -86,6 +102,8 @@ pub struct SubmitJob {
 pub struct ClaimJob {
     job_id: JobId,
     expected_lease_token: Option<LeaseToken>,
+    workers: Workers,
+    cut_k: KCut,
     // TODO trace_id
 }
 
