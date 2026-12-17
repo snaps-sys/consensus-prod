@@ -1,7 +1,8 @@
 use crate::id::{IncidentId, JobId, RequestId};
 use crate::types::{
-    AckCallback, ClaimJob, CompleteJob, FailJob, Failure, InferenceResult, KCut, LeaseToken,
-    Outcome, SubmitJob, Workers,
+    command::{AckCallback, ClaimJob, CompleteJob, FailJob, SubmitJob},
+    entry::{KCut, LeaseToken, Workers},
+    outcome::{Failure, InferenceResult, Outcome},
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
