@@ -5,10 +5,10 @@ use crate::types::{
     outcome::{Failure, InferenceResult, Outcome},
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// job map mutated only by apply, in log order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateMachine {
     jobs: HashMap<JobId, Shell>,
 }
@@ -29,8 +29,8 @@ impl StateMachine {
     }
 }
 
-/// replicated job metadata; `request_id` is the stored `SubmitJob` log index.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// replicated job metadata; request id is the stored submit job log index.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shell {
     incident_id: IncidentId,
     request_id: RequestId,
@@ -51,7 +51,7 @@ impl Shell {
     }
 
     #[must_use]
-    pub fn path(&self) -> &PathBuf {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -66,8 +66,8 @@ impl Shell {
     }
 }
 
-/// replicated command payload; `EntryContext` travels beside it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// replicated command payload; entry context travels beside it.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Log {
     SubmitJob(SubmitJob),
     ClaimJob(ClaimJob),
@@ -77,8 +77,8 @@ pub enum Log {
     // Prunejobs, TODO
 }
 
-/// visible states with the payload
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// visible states with the payload each carries.
+#[derive(Debug, Clone, PartialEq)]
 pub enum JobPhase {
     Pending,
     Leased {

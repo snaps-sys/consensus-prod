@@ -2,6 +2,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     AbsolutePathRequired,
+    ConfidenceOutOfRange,
     EmptyPayloadHash,
     WorkersDoNotMatchCut,
 }
