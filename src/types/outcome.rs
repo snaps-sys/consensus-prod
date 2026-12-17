@@ -1,12 +1,14 @@
+use serde::{Deserialize, Serialize};
+
 /// terminal inference result; decides which callback payload is sent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Success(InferenceResult),
     Failure(Failure),
 }
 
 /// terminal broker failure reasons; transient worker errors stay local to the broker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
     BadPath,
     InvalidInput,
@@ -15,25 +17,41 @@ pub enum Failure {
 }
 
 /// owned apply receipt; each command returns a subset of these variants.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     Created,
     Transitioned,
     Duplicate,
 }
 
-/// binary classifier output; confidence is in 0..=1.
-#[derive(Debug, Copy, Clone, PartialEq)]
+/// binary classifier output; confidence is in 1..=100.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 pub struct InferenceResult {
     pub(crate) label: bool,
-    pub(crate) confidence: f32,
+    pub(crate) confidence: u8,
+}
+
+#[derive(Deserialize)]
+struct InferenceResultRaw {
+    label: bool,
+    confidence: u8,
+}
+
+impl<'de> Deserialize<'de> for InferenceResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = InferenceResultRaw::deserialize(deserializer)?;
+        Self::new(raw.label, raw.confidence).map_err(serde::de::Error::custom)
+    }
 }
 
 impl InferenceResult {
     /// # Errors
-    /// returns confidence out of range error when confidence is outside 0..=1 or NaN.
-    pub fn new(label: bool, confidence: f32) -> Result<Self, crate::error::ValidationError> {
-        if !(0.0..=1.0).contains(&confidence) {
+    /// returns confidence out of range error when confidence is outside 1..=100.
+    pub fn new(label: bool, confidence: u8) -> Result<Self, crate::error::ValidationError> {
+        if !(1..=100).contains(&confidence) {
             return Err(crate::error::ValidationError::ConfidenceOutOfRange);
         }
         Ok(Self { label, confidence })
@@ -46,20 +64,25 @@ mod tests {
     use crate::error::ValidationError;
 
     #[test]
-    fn result_rejects_confidence_outside_unit_interval() {
+    fn result_rejects_confidence_outside_range() {
         assert_eq!(
-            InferenceResult::new(true, 1.1),
+            InferenceResult::new(true, 0),
             Err(ValidationError::ConfidenceOutOfRange)
         );
         assert_eq!(
-            InferenceResult::new(false, -0.1),
+            InferenceResult::new(false, 101),
             Err(ValidationError::ConfidenceOutOfRange)
         );
-        assert_eq!(
-            InferenceResult::new(true, f32::NAN),
-            Err(ValidationError::ConfidenceOutOfRange)
+        assert!(InferenceResult::new(true, 1).is_ok());
+        assert!(InferenceResult::new(false, 100).is_ok());
+        assert!(
+            serde_json::from_str::<InferenceResult>(r#"{"label":true,"confidence":0}"#).is_err()
         );
-        assert!(InferenceResult::new(true, 0.0).is_ok());
-        assert!(InferenceResult::new(false, 1.0).is_ok());
+        assert!(
+            serde_json::from_str::<InferenceResult>(r#"{"label":true,"confidence":101}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<InferenceResult>(r#"{"label":true,"confidence":100}"#).is_ok()
+        );
     }
 }

@@ -1,8 +1,9 @@
 use crate::id::{LogIndex, Term};
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 
 /// context of the command's own log entry; supplied by raft, never carried in the command payload.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryContext {
     term: Term,
     log_index: LogIndex,
@@ -26,7 +27,7 @@ impl EntryContext {
 }
 
 /// workers assigned to claim: a runs first part or full model, b runs second part.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workers {
     pub(crate) a: Option<NonZeroU16>,
     pub(crate) b: Option<NonZeroU16>,
@@ -40,7 +41,7 @@ impl Workers {
 }
 
 /// chosen cut k, legal against cuts table; 0 means full model on one worker.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KCut {
     pub(crate) layer: u64,
 }
@@ -54,7 +55,7 @@ impl KCut {
 
 /// lease identity taken from claiming claim job entry context.
 /// term ordering gates higher-term reclaim; index breaks ties within a term.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseToken {
     pub(crate) term: Term,
     pub(crate) index: LogIndex,
