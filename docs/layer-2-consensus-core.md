@@ -8,7 +8,7 @@ raft log = append-only commands. state machine = job map keyed by `job_id` + sto
 
 visible states: `Pending`, `Leased`, `AwaitingAck(Outcome)`, `Done`, `Failed`. `Outcome` is `Success(result)` or `Failure(failure_reason)`. `Done` stores result; `Failed` stores `failure_reason`. `AwaitingAck` means waiting callback delivery; its outcome decides which callback to send. callback attempt count and backoff stay in leader RAM and trace under `callback_attempts`.
 
-`LeaseToken { term, index }` comes from the `ClaimJob` entry `LogId`: `term = EntryContext.term`, `index = EntryContext.log_index`. raft supplies entry context; command payloads never carry the term or index of their own entry.
+`LeaseToken { term, index }` comes from the `ClaimJob` entry `LogId`: `term = EntryContext.term`, `index = EntryContext.log_index`. raft supplies entry context; command payloads never carry the term or index of their own entry. `RequestId` is the stored `SubmitJob` log index.
 
 ## commands
 
