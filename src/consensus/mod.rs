@@ -13,7 +13,7 @@ use openraft::alias::LogIdOf;
 use openraft::vote::RaftLeaderId;
 
 pub use log_store::LogStore;
-pub use network::{NetworkFactory, NodeRegistry};
+pub use network::{NetworkFactory, NodeRegistry, TcpNetworkFactory, TcpRpcServer};
 pub use state_machine::StateMachineStore;
 
 openraft::declare_raft_types!(
