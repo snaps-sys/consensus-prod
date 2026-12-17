@@ -16,6 +16,17 @@ pub enum Failure {
     RetryExhausted,
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BadPath => "BadPath",
+            Self::InvalidInput => "InvalidInput",
+            Self::InternalError => "InternalError",
+            Self::RetryExhausted => "RetryExhausted",
+        })
+    }
+}
+
 /// owned apply receipt; each command returns a subset of these variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
@@ -55,6 +66,16 @@ impl InferenceResult {
             return Err(crate::error::ValidationError::ConfidenceOutOfRange);
         }
         Ok(Self { label, confidence })
+    }
+
+    #[must_use]
+    pub fn label(self) -> bool {
+        self.label
+    }
+
+    #[must_use]
+    pub fn confidence(self) -> u8 {
+        self.confidence
     }
 }
 

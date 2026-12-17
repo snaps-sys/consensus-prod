@@ -1,5 +1,6 @@
 use super::{TypeConfig, entry_context};
-use crate::state::StateMachine;
+use crate::id::JobId;
+use crate::state::{Shell, StateMachine};
 use futures_util::TryStreamExt;
 use openraft::OptionalSend;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
@@ -9,7 +10,6 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
-/// in-memory job state machine with cloned snapshots.
 #[derive(Clone)]
 pub struct StateMachineStore {
     inner: Arc<Mutex<StateMachineInner>>,
@@ -41,12 +41,26 @@ impl StateMachineStore {
             .map_err(|_| io::Error::other("state machine lock poisoned"))
     }
 
-    /// returns a clone of the current job state.
-    ///
     /// # Errors
     /// returns an io error when the state machine lock is poisoned.
     pub fn state(&self) -> io::Result<StateMachine> {
         Ok(self.lock()?.state.clone())
+    }
+
+    /// runs a read-only callback against the current job state without cloning it.
+    ///
+    /// # Errors
+    /// returns an io error when the state machine lock is poisoned.
+    pub fn with_state<R>(&self, f: impl FnOnce(&StateMachine) -> R) -> io::Result<R> {
+        let inner = self.lock()?;
+        Ok(f(&inner.state))
+    }
+
+    /// # Errors
+    /// returns an io error when the state machine lock is poisoned.
+    pub fn job(&self, job_id: &JobId) -> io::Result<Option<Shell>> {
+        let inner = self.lock()?;
+        Ok(inner.state.get(job_id).cloned())
     }
 
     /// returns a receiver that changes after each applied entry or installed snapshot.
@@ -67,7 +81,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             last_log_id: inner.last_applied,
             last_membership: inner.membership.clone(),
         };
-        // shortcut: snapshots clone state in memory, serialize when persistence or transport is added
+        // shortcut: snapshots clone state in memory; TCP transport serializes via serde_json, snapshot persistence is still absent
         let snapshot = SnapshotOf::<TypeConfig, Self::SnapshotData> {
             meta: meta.clone(),
             snapshot: inner.state.clone(),
