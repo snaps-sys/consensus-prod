@@ -10,6 +10,11 @@ pub struct EntryContext {
 
 impl EntryContext {
     #[must_use]
+    pub fn new(term: Term, log_index: LogIndex) -> Self {
+        Self { term, log_index }
+    }
+
+    #[must_use]
     pub fn term(self) -> Term {
         self.term
     }
@@ -27,10 +32,24 @@ pub struct Workers {
     b: Option<NonZeroU16>,
 }
 
+impl Workers {
+    #[must_use]
+    pub fn new(a: Option<NonZeroU16>, b: Option<NonZeroU16>) -> Self {
+        Self { a, b }
+    }
+}
+
 /// chosen cut `k*`, legal against `cuts.csv`; 0 means full model on one worker.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct KCut {
     layer: u64,
+}
+
+impl KCut {
+    #[must_use]
+    pub fn new(layer: u64) -> Self {
+        Self { layer }
+    }
 }
 
 /// lease identity taken from the claiming `ClaimJob` entry's `EntryContext`.

@@ -21,6 +21,13 @@ pub struct InferenceResult {
     confidence: u8,
 }
 
+impl InferenceResult {
+    #[must_use]
+    pub fn new(label: bool, confidence: u8) -> Self {
+        Self { label, confidence }
+    }
+}
+
 /// terminal broker failure reasons; transient worker errors stay local to the broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
