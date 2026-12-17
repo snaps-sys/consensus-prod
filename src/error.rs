@@ -1,3 +1,11 @@
+/// constructor validation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    AbsolutePathRequired,
+    EmptyPayloadHash,
+    WorkersDoNotMatchCut,
+}
+
 /// apply transition errors; state is unchanged on any error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
