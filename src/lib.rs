@@ -5,6 +5,7 @@
 
 pub mod broker;
 pub mod consensus;
+pub mod coordinator;
 pub mod error;
 pub mod id;
 pub mod inference;
