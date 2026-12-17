@@ -5,7 +5,9 @@ use crate::types::{
     entry::{EntryContext, KCut, LeaseToken, Workers},
     outcome::{Failure, InferenceResult, Outcome, Reply},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 mod ack;
@@ -15,7 +17,7 @@ mod fail;
 mod submit;
 
 /// job map mutated only by apply, in log order.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateMachine {
     jobs: HashMap<JobId, Shell>,
 }
@@ -51,7 +53,7 @@ impl StateMachine {
 }
 
 /// replicated job metadata; request id is the stored submit job log index.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shell {
     incident_id: IncidentId,
     request_id: RequestId,
@@ -88,7 +90,7 @@ impl Shell {
 }
 
 /// replicated command payload; entry context travels beside it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Log {
     SubmitJob(SubmitJob),
     ClaimJob(ClaimJob),
@@ -98,8 +100,14 @@ pub enum Log {
     // Prunejobs, TODO
 }
 
+impl fmt::Display for Log {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
 /// visible states with the payload each carries.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobPhase {
     Pending,
     Leased {
@@ -148,7 +156,7 @@ mod tests {
         }
     }
 
-    fn result(label: bool, confidence: f32) -> InferenceResult {
+    fn result(label: bool, confidence: u8) -> InferenceResult {
         InferenceResult::new(label, confidence).unwrap()
     }
 
@@ -168,7 +176,7 @@ mod tests {
         Log::ClaimJob(ClaimJob::new(job_id(), expected, workers(cut), KCut::new(cut)).unwrap())
     }
 
-    fn complete_log(token: LeaseToken, label: bool, confidence: f32) -> Log {
+    fn complete_log(token: LeaseToken, label: bool, confidence: u8) -> Log {
         Log::CompleteJob(CompleteJob::new(job_id(), token, result(label, confidence)))
     }
 
@@ -283,23 +291,23 @@ mod tests {
         assert_err(
             &mut state,
             entry(4, 4),
-            complete_log(lease(1, 1), true, 0.9),
+            complete_log(lease(1, 1), true, 90),
             ApplyError::StaleLease,
         );
         assert_eq!(
-            state.apply(entry(4, 4), complete_log(token, true, 0.9)),
+            state.apply(entry(4, 4), complete_log(token, true, 90)),
             Ok(Reply::Transitioned)
         );
         let before = state.clone();
         assert_eq!(
-            state.apply(entry(5, 5), complete_log(token, true, 0.9)),
+            state.apply(entry(5, 5), complete_log(token, true, 90)),
             Ok(Reply::Duplicate)
         );
         assert_eq!(state, before);
         assert_err(
             &mut state,
             entry(5, 5),
-            complete_log(token, false, 0.9),
+            complete_log(token, false, 90),
             ApplyError::ResultConflict,
         );
         assert_eq!(state.apply(entry(5, 5), ack_log()), Ok(Reply::Transitioned));
@@ -340,7 +348,7 @@ mod tests {
         assert_err(
             &mut failed,
             entry(6, 6),
-            complete_log(token, true, 0.9),
+            complete_log(token, true, 90),
             ApplyError::JobTerminal,
         );
     }

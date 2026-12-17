@@ -1,9 +1,10 @@
+use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU64, TryFromIntError};
 
 /// newtype string id; equality is identity/dedup key.
 macro_rules! id_type {
     ($name:ident) => {
-        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
         pub struct $name(String);
 
         impl $name {
@@ -25,7 +26,7 @@ id_type!(IncidentId);
 id_type!(JobId);
 
 /// nonzero raft log index, 1-based for entries.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LogIndex(NonZeroU64);
 
 impl LogIndex {
@@ -55,7 +56,7 @@ impl TryFrom<u64> for LogIndex {
 }
 
 /// raft term. term 0 only exists before any entry, so it is not representable.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Term(NonZeroU64);
 
 impl Term {
@@ -85,7 +86,7 @@ impl TryFrom<u64> for Term {
 }
 
 /// stored submit job log index; sent to workers as inference request id.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestId(LogIndex);
 
 impl RequestId {

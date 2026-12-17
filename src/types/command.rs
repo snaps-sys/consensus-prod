@@ -2,11 +2,12 @@ use crate::error::ValidationError;
 use crate::id::{IncidentId, JobId};
 use crate::types::entry::{KCut, LeaseToken, Workers};
 use crate::types::outcome::{Failure, InferenceResult};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// payload hash dedups retries of same job id; photo path is a shared absolute path
 /// that apply stores but never touches.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitJob {
     pub(crate) job_id: JobId,
     pub(crate) incident_id: IncidentId,
@@ -41,7 +42,7 @@ impl SubmitJob {
 
 /// expected lease token None only claims pending; Some token must match to replace a
 /// lower-term lease. cut 0 needs worker a; split cuts need both a and b.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimJob {
     pub(crate) job_id: JobId,
     pub(crate) expected_lease_token: Option<LeaseToken>,
@@ -72,7 +73,7 @@ impl ClaimJob {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckCallback {
     pub(crate) job_id: JobId,
     // TODO trace_id
@@ -86,7 +87,7 @@ impl AckCallback {
 }
 
 /// token must equal active lease token; result drives duplicate and conflict checks.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteJob {
     pub(crate) job_id: JobId,
     pub(crate) token: LeaseToken,
@@ -106,7 +107,7 @@ impl CompleteJob {
 }
 
 /// token must equal active lease token; failure reason drives duplicate and conflict checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailJob {
     pub(crate) job_id: JobId,
     pub(crate) token: LeaseToken,
