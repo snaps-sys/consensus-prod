@@ -1,12 +1,17 @@
 use std::num::{NonZeroU64, TryFromIntError};
 
-/// newtype string id.
+/// newtype string id; equality is identity/dedup key.
 macro_rules! id_type {
     ($name:ident) => {
         #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-        pub struct $name(pub String);
+        pub struct $name(String);
 
         impl $name {
+            #[must_use]
+            pub fn new(value: String) -> Option<Self> {
+                (!value.is_empty()).then_some(Self(value))
+            }
+
             pub fn get(&self) -> &str {
                 &self.0
             }
@@ -14,9 +19,9 @@ macro_rules! id_type {
     };
 }
 
-// object id in the `photo` backend.
+// object id in the photo backend.
 id_type!(IncidentId);
-// `incident_id:photo_sha256` plus `:attempt=N`; retries after terminal failure use a new JobId.
+// incident_id:photo_sha256 plus :attempt=N; retries after terminal failure use a new JobId.
 id_type!(JobId);
 
 /// nonzero raft log index, 1-based for entries.
@@ -79,12 +84,30 @@ impl TryFrom<u64> for Term {
     }
 }
 
-/// stored `SubmitJob` log index; sent to workers as inference `request_id`.
+/// stored submit job log index; sent to workers as inference request id.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct RequestId(LogIndex);
+
+impl RequestId {
+    #[must_use]
+    pub fn get(self) -> LogIndex {
+        self.0
+    }
+}
 
 impl From<LogIndex> for RequestId {
     fn from(index: LogIndex) -> Self {
         Self(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_rejects_empty() {
+        assert!(JobId::new(String::new()).is_none());
+        assert!(IncidentId::new("incident".into()).is_some());
     }
 }
