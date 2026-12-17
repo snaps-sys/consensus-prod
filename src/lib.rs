@@ -1,0 +1,9 @@
+//! Consensus core: replicated job state machine, command types, and apply errors.
+
+#![forbid(unsafe_code)]
+#![warn(clippy::pedantic)]
+
+pub mod error;
+pub mod id;
+pub mod state;
+pub mod types;

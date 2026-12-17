@@ -1,21 +1,90 @@
+use std::num::{NonZeroU64, TryFromIntError};
+
+/// newtype string id.
 macro_rules! id_type {
     ($name:ident) => {
-        #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-        pub struct $name(pub u64);
+        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+        pub struct $name(pub String);
 
         impl $name {
-            pub fn get(self) -> u64 {
-                self.0
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}({})", stringify!($name), self.0)
+            pub fn get(&self) -> &str {
+                &self.0
             }
         }
     };
 }
-// TODO: add a generator for creating new IDs
-id_type!(RequestId);
+
+// object id in the `photo` backend.
 id_type!(IncidentId);
+// `incident_id:photo_sha256` plus `:attempt=N`; retries after terminal failure use a new JobId.
+id_type!(JobId);
+
+/// nonzero raft log index, 1-based for entries.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogIndex(NonZeroU64);
+
+impl LogIndex {
+    #[must_use]
+    pub fn new(index: NonZeroU64) -> Self {
+        Self(index)
+    }
+
+    #[must_use]
+    pub fn get(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl From<LogIndex> for u64 {
+    fn from(index: LogIndex) -> Self {
+        index.0.get()
+    }
+}
+
+impl TryFrom<u64> for LogIndex {
+    type Error = TryFromIntError;
+
+    fn try_from(index: u64) -> Result<Self, Self::Error> {
+        Ok(Self(NonZeroU64::try_from(index)?))
+    }
+}
+
+/// raft term. term 0 only exists before any entry, so it is not representable.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Term(NonZeroU64);
+
+impl Term {
+    #[must_use]
+    pub fn new(term: NonZeroU64) -> Self {
+        Self(term)
+    }
+
+    #[must_use]
+    pub fn get(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl From<Term> for u64 {
+    fn from(term: Term) -> Self {
+        term.0.get()
+    }
+}
+
+impl TryFrom<u64> for Term {
+    type Error = TryFromIntError;
+
+    fn try_from(term: u64) -> Result<Self, Self::Error> {
+        Ok(Self(NonZeroU64::try_from(term)?))
+    }
+}
+
+/// stored `SubmitJob` log index; sent to workers as inference `request_id`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RequestId(LogIndex);
+
+impl From<LogIndex> for RequestId {
+    fn from(index: LogIndex) -> Self {
+        Self(index)
+    }
+}
