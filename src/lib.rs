@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
+pub mod broker;
 pub mod consensus;
 pub mod error;
 pub mod id;
