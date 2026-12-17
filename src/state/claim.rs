@@ -58,6 +58,7 @@ pub(super) fn apply(
 
     if let Some(phase) = next {
         shell.phase = phase;
+        shell.cut_k = Some(cmd.cut_k);
     }
     Ok(reply)
 }

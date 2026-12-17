@@ -60,6 +60,8 @@ pub struct Shell {
     path: PathBuf,
     payload_hash: String,
     phase: JobPhase,
+    #[serde(default)]
+    cut_k: Option<KCut>,
 }
 
 impl Shell {
@@ -87,6 +89,11 @@ impl Shell {
     pub fn phase(&self) -> &JobPhase {
         &self.phase
     }
+
+    #[must_use]
+    pub fn cut_k(&self) -> Option<KCut> {
+        self.cut_k
+    }
 }
 
 /// replicated command payload; entry context travels beside it.
@@ -106,7 +113,6 @@ impl fmt::Display for Log {
     }
 }
 
-/// visible states with the payload each carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobPhase {
     Pending,
@@ -282,6 +288,42 @@ mod tests {
                 cut_k: KCut::new(3),
             }
         );
+        assert_eq!(state.get(&job_id()).unwrap().cut_k(), Some(KCut::new(3)));
+    }
+
+    #[test]
+    fn cut_k_retains_after_lease() {
+        let mut state = pending_with("hash");
+        assert_eq!(state.get(&job_id()).unwrap().cut_k(), None);
+        assert_eq!(
+            state.apply(entry(2, 3), claim_log(None, 3)),
+            Ok(Reply::Transitioned)
+        );
+        assert_eq!(state.get(&job_id()).unwrap().cut_k(), Some(KCut::new(3)));
+        let token = lease(2, 3);
+        assert_eq!(
+            state.apply(entry(4, 4), complete_log(token, true, 90)),
+            Ok(Reply::Transitioned)
+        );
+        assert_eq!(state.get(&job_id()).unwrap().cut_k(), Some(KCut::new(3)));
+        assert_eq!(state.apply(entry(5, 5), ack_log()), Ok(Reply::Transitioned));
+        assert_eq!(state.get(&job_id()).unwrap().cut_k(), Some(KCut::new(3)));
+
+        let mut failed = pending_with("hash");
+        assert_eq!(
+            failed.apply(entry(2, 3), claim_log(None, 3)),
+            Ok(Reply::Transitioned)
+        );
+        assert_eq!(
+            failed.apply(entry(4, 4), fail_log(token, Failure::BadPath)),
+            Ok(Reply::Transitioned)
+        );
+        assert_eq!(failed.get(&job_id()).unwrap().cut_k(), Some(KCut::new(3)));
+        assert_eq!(
+            failed.apply(entry(5, 5), ack_log()),
+            Ok(Reply::Transitioned)
+        );
+        assert_eq!(failed.get(&job_id()).unwrap().cut_k(), Some(KCut::new(3)));
     }
 
     #[test]

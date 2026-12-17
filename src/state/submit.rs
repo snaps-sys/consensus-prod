@@ -30,6 +30,7 @@ pub(super) fn apply(
                 path: photo_path,
                 payload_hash,
                 phase: JobPhase::Pending,
+                cut_k: None,
             });
             Ok(Reply::Created)
         }
