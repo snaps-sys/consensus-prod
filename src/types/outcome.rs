@@ -5,6 +5,15 @@ pub enum Outcome {
     Failure(Failure),
 }
 
+/// terminal broker failure reasons; transient worker errors stay local to the broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    BadPath,
+    InvalidInput,
+    InternalError,
+    RetryExhausted,
+}
+
 /// owned apply receipt; each command returns a subset of these variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
@@ -53,13 +62,4 @@ mod tests {
         assert!(InferenceResult::new(true, 0.0).is_ok());
         assert!(InferenceResult::new(false, 1.0).is_ok());
     }
-}
-
-/// terminal broker failure reasons; transient worker errors stay local to the broker.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failure {
-    BadPath,
-    InvalidInput,
-    InternalError,
-    RetryExhausted,
 }
