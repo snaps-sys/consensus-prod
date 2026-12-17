@@ -25,10 +25,26 @@ pub enum Reply {
 }
 
 /// binary classifier output; confidence is in 1..=100.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 pub struct InferenceResult {
     pub(crate) label: bool,
     pub(crate) confidence: u8,
+}
+
+#[derive(Deserialize)]
+struct InferenceResultRaw {
+    label: bool,
+    confidence: u8,
+}
+
+impl<'de> Deserialize<'de> for InferenceResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = InferenceResultRaw::deserialize(deserializer)?;
+        Self::new(raw.label, raw.confidence).map_err(serde::de::Error::custom)
+    }
 }
 
 impl InferenceResult {
@@ -59,5 +75,14 @@ mod tests {
         );
         assert!(InferenceResult::new(true, 1).is_ok());
         assert!(InferenceResult::new(false, 100).is_ok());
+        assert!(
+            serde_json::from_str::<InferenceResult>(r#"{"label":true,"confidence":0}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<InferenceResult>(r#"{"label":true,"confidence":101}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<InferenceResult>(r#"{"label":true,"confidence":100}"#).is_ok()
+        );
     }
 }

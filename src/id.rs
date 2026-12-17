@@ -4,8 +4,18 @@ use std::num::{NonZeroU64, TryFromIntError};
 /// newtype string id; equality is identity/dedup key.
 macro_rules! id_type {
     ($name:ident) => {
-        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize)]
         pub struct $name(String);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let value = String::deserialize(deserializer)?;
+                Self::new(value).ok_or_else(|| serde::de::Error::custom("empty id"))
+            }
+        }
 
         impl $name {
             #[must_use]
@@ -110,5 +120,7 @@ mod tests {
     fn id_rejects_empty() {
         assert!(JobId::new(String::new()).is_none());
         assert!(IncidentId::new("incident".into()).is_some());
+        assert!(serde_json::from_str::<JobId>("\"\"").is_err());
+        assert!(serde_json::from_str::<JobId>("\"incident:hash\"").is_ok());
     }
 }
