@@ -25,11 +25,11 @@ impl EntryContext {
     }
 }
 
-/// workers assigned to the claim: `a` runs `PART_FIRST` or full model, `b` runs `PART_SECOND`.
+/// workers assigned to claim: a runs first part or full model, b runs second part.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Workers {
-    a: Option<NonZeroU16>,
-    b: Option<NonZeroU16>,
+    pub(crate) a: Option<NonZeroU16>,
+    pub(crate) b: Option<NonZeroU16>,
 }
 
 impl Workers {
@@ -39,10 +39,10 @@ impl Workers {
     }
 }
 
-/// chosen cut `k*`, legal against `cuts.csv`; 0 means full model on one worker.
+/// chosen cut k, legal against cuts table; 0 means full model on one worker.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct KCut {
-    layer: u64,
+    pub(crate) layer: u64,
 }
 
 impl KCut {
@@ -52,12 +52,12 @@ impl KCut {
     }
 }
 
-/// lease identity taken from the claiming `ClaimJob` entry's `EntryContext`.
+/// lease identity taken from claiming claim job entry context.
 /// term ordering gates higher-term reclaim; index breaks ties within a term.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LeaseToken {
-    term: Term,
-    index: LogIndex,
+    pub(crate) term: Term,
+    pub(crate) index: LogIndex,
 }
 
 impl From<EntryContext> for LeaseToken {
