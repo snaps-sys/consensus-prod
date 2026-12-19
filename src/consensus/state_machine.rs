@@ -1,6 +1,6 @@
 use super::{TypeConfig, entry_context};
 use crate::id::JobId;
-use crate::state::{Shell, StateMachine};
+use crate::state::{Log, Shell, StateMachine};
 use futures_util::TryStreamExt;
 use openraft::OptionalSend;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
@@ -111,6 +111,26 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id;
             let payload = entry.payload;
+            let trace_enabled = crate::trace::enabled();
+            let (kind, job_id) = if trace_enabled {
+                match &payload {
+                    EntryPayload::Blank => ("blank", None),
+                    EntryPayload::Membership(_) => ("membership", None),
+                    EntryPayload::Normal(log) => match log {
+                        Log::SubmitJob(cmd) => ("submit_job", Some(cmd.job_id.get().to_owned())),
+                        Log::ClaimJob(cmd) => ("claim_job", Some(cmd.job_id.get().to_owned())),
+                        Log::CompleteJob(cmd) => {
+                            ("complete_job", Some(cmd.job_id.get().to_owned()))
+                        }
+                        Log::FailJob(cmd) => ("fail_job", Some(cmd.job_id.get().to_owned())),
+                        Log::AckCallback(cmd) => {
+                            ("ack_callback", Some(cmd.job_id.get().to_owned()))
+                        }
+                    },
+                }
+            } else {
+                ("", None)
+            };
             let (response, revision) = {
                 let mut inner = self.lock()?;
                 let response = match payload {
@@ -129,6 +149,21 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 inner.revision += 1;
                 (response, inner.revision)
             };
+            if trace_enabled {
+                let result = match &response {
+                    None => "none",
+                    Some(Ok(_)) => "ok",
+                    Some(Err(_)) => "err",
+                };
+                crate::trace::apply(
+                    log_id.index,
+                    log_id.committed_leader_id().term,
+                    kind,
+                    job_id.as_deref(),
+                    result,
+                    revision,
+                );
+            }
             self.applied_tx.send_replace(revision);
             if let Some(responder) = responder {
                 responder.send(response);
