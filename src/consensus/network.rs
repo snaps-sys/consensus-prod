@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
@@ -329,21 +330,30 @@ impl TcpRpcServer {
         self.listener.local_addr()
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, cancel: CancellationToken) {
         let connections = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         loop {
-            let Ok(permit) = connections.clone().acquire_owned().await else {
-                return;
+            let permit = tokio::select! {
+                () = cancel.cancelled() => return,
+                permit = connections.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
             };
-            if let Ok((stream, _)) = self.listener.accept().await {
-                let raft = self.raft.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = handle_connection(raft, stream).await;
-                });
-            } else {
-                drop(permit);
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                accepted = self.listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let raft = self.raft.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_connection(raft, stream).await;
+                        });
+                    } else {
+                        drop(permit);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
         }
     }
@@ -418,7 +428,7 @@ async fn dispatch_request(raft: &Raft, request: RpcRequest) -> RpcResponse {
 }
 
 struct Peer {
-    addr: SocketAddr,
+    addr: String,
     connection: AsyncMutex<Option<TcpStream>>,
 }
 
@@ -429,14 +439,14 @@ pub struct TcpNetworkFactory {
 
 impl TcpNetworkFactory {
     #[must_use]
-    pub fn new(peers: impl IntoIterator<Item = (u64, SocketAddr)>) -> Self {
+    pub fn new(peers: impl IntoIterator<Item = (u64, impl Into<String>)>) -> Self {
         let peers = peers
             .into_iter()
             .map(|(id, addr)| {
                 (
                     id,
                     Arc::new(Peer {
-                        addr,
+                        addr: addr.into(),
                         connection: AsyncMutex::new(None),
                     }),
                 )
@@ -469,7 +479,7 @@ enum CallError {
     Transport(String),
 }
 
-async fn connect_peer(addr: SocketAddr) -> Result<TcpStream, String> {
+async fn connect_peer(addr: &str) -> Result<TcpStream, String> {
     let stream = TcpStream::connect(addr)
         .await
         .map_err(|error| format!("connect {addr} failed: {error}"))?;
@@ -502,7 +512,7 @@ impl TcpNetwork {
             loop {
                 let mut stream = match connection.take() {
                     Some(stream) => stream,
-                    None => connect_peer(peer.addr)
+                    None => connect_peer(&peer.addr)
                         .await
                         .map_err(CallError::Transport)?,
                 };
@@ -534,7 +544,7 @@ impl TcpNetwork {
         tokio::time::timeout(timeout, async move {
             let mut retried = false;
             loop {
-                let mut stream = connect_peer(peer.addr)
+                let mut stream = connect_peer(&peer.addr)
                     .await
                     .map_err(CallError::Transport)?;
                 match exchange(&mut stream, request).await {

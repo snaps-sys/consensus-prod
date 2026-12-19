@@ -73,7 +73,8 @@ async fn coordinator_and_tcp_raft_cluster_accept_job() {
     let mut rpc_tasks: Vec<JoinHandle<()>> = Vec::new();
     for node_id in NODE_IDS {
         let store = StateMachineStore::default();
-        let network = TcpNetworkFactory::new(addresses.clone());
+        let network =
+            TcpNetworkFactory::new(addresses.iter().map(|(&id, addr)| (id, addr.to_string())));
         let raft = Raft::build(
             node_id,
             config.clone(),
@@ -86,7 +87,9 @@ async fn coordinator_and_tcp_raft_cluster_accept_job() {
         let rpc_server = TcpRpcServer::bind(addresses[&node_id], raft.clone())
             .await
             .expect("bind rpc server");
-        rpc_tasks.push(tokio::spawn(rpc_server.run()));
+        rpc_tasks.push(tokio::spawn(
+            rpc_server.run(tokio_util::sync::CancellationToken::new()),
+        ));
         stores.push(store);
         nodes.push(raft);
     }
