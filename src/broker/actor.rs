@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 const P_FAIL_ALPHA: f64 = 0.2;
 const P_FAIL_MIN: f64 = 0.01;
@@ -126,11 +127,11 @@ impl Broker {
     }
 
     #[must_use]
-    pub fn spawn(self) -> JoinHandle<()> {
-        tokio::spawn(self.run())
+    pub fn spawn(self, cancel: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(self.run(cancel))
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, cancel: CancellationToken) {
         let mut applied = self.ctx.store.subscribe();
         let mut metrics = self.ctx.raft.metrics();
         let mut tasks: JoinSet<(JobId, DriverReport)> = JoinSet::new();
@@ -139,13 +140,28 @@ impl Broker {
         let mut retry_at: HashMap<JobId, Instant> = HashMap::new();
         let mut p_fail = self.ctx.config.initial_p_fail;
         let mut active_term: Option<u64> = None;
+        let mut active_leader: Option<u64> = None;
 
         loop {
-            let leader = {
+            let (leader, current_leader, current_term) = {
                 let snapshot = metrics.borrow_watched();
-                snapshot.state.is_leader().then_some(snapshot.current_term)
+                (
+                    snapshot.state.is_leader().then_some(snapshot.current_term),
+                    snapshot.current_leader,
+                    snapshot.current_term,
+                )
             };
+            if active_leader != current_leader {
+                crate::trace::leader_change(current_term, current_leader);
+                active_leader = current_leader;
+            }
             if active_term != leader {
+                let role = if leader.is_some() {
+                    "leader"
+                } else {
+                    "follower"
+                };
+                crate::trace::role_change(leader.unwrap_or(current_term), role);
                 tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 in_flight.clear();
@@ -169,6 +185,11 @@ impl Broker {
 
             let next_retry = retry_at.values().copied().min();
             tokio::select! {
+                () = cancel.cancelled() => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    break;
+                }
                 changed = applied.changed() => {
                     if changed.is_err() {
                         break;
@@ -181,18 +202,15 @@ impl Broker {
                 }
                 joined = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Ok((job_id, report))) = joined {
-                        in_flight.remove(&job_id);
-                        inference_in_flight.remove(&job_id);
-                        for failed in report.outcomes {
-                            let sample = if failed { 1.0 } else { 0.0 };
-                            p_fail = (p_fail + P_FAIL_ALPHA * (sample - p_fail))
-                                .clamp(P_FAIL_MIN, P_FAIL_MAX);
-                        }
-                        if report.retry {
-                            retry_at.insert(job_id, Instant::now() + self.ctx.config.retry_delay);
-                        } else {
-                            retry_at.remove(&job_id);
-                        }
+                        record_job_report(
+                            job_id,
+                            &report,
+                            &mut in_flight,
+                            &mut inference_in_flight,
+                            &mut retry_at,
+                            &mut p_fail,
+                            self.ctx.config.retry_delay,
+                        );
                     }
                 }
                 () = async move {
@@ -297,6 +315,39 @@ impl Broker {
     }
 }
 
+fn record_job_report(
+    job_id: JobId,
+    report: &DriverReport,
+    in_flight: &mut HashSet<JobId>,
+    inference_in_flight: &mut HashSet<JobId>,
+    retry_at: &mut HashMap<JobId, Instant>,
+    p_fail: &mut f64,
+    retry_delay: Duration,
+) {
+    in_flight.remove(&job_id);
+    inference_in_flight.remove(&job_id);
+    if !report.outcomes.is_empty() {
+        let prev_p_fail = *p_fail;
+        let failures = report.outcomes.iter().filter(|&&f| f).count();
+        for failed in &report.outcomes {
+            let sample = if *failed { 1.0 } else { 0.0 };
+            *p_fail = (*p_fail + P_FAIL_ALPHA * (sample - *p_fail)).clamp(P_FAIL_MIN, P_FAIL_MAX);
+        }
+        crate::trace::p_fail_update(
+            job_id.get(),
+            prev_p_fail,
+            *p_fail,
+            report.outcomes.len(),
+            failures,
+        );
+    }
+    if report.retry {
+        retry_at.insert(job_id, Instant::now() + retry_delay);
+    } else {
+        retry_at.remove(&job_id);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SelectionParams {
     bandwidth_bytes_per_ms: f64,
@@ -377,11 +428,13 @@ async fn run_inference_job(
     let Some(token) = claim_job(&ctx, &job_id, claim, workers, cut_k, current_term).await else {
         return DriverReport::finished(outcomes);
     };
+    crate::trace::claim_job(job_id.get(), u64::from(cut), selection.p_fail);
     let Ok(payload) = load_photo(shell.path()).await else {
         return finish_failure(&ctx, job_id, token, Failure::BadPath, outcomes).await;
     };
     let outcome = run_inference(
         &ctx,
+        job_id.get(),
         &shell,
         cut,
         healthy.as_ref(),
@@ -481,6 +534,7 @@ fn recover_lease(
 #[allow(clippy::too_many_arguments)]
 async fn run_inference(
     ctx: &BrokerContext,
+    job_id: &str,
     shell: &Shell,
     cut: u32,
     healthy: &[NonZeroU16],
@@ -499,7 +553,10 @@ async fn run_inference(
             payload: payload.to_vec(),
             part: v1::Part::First as i32,
         };
-        let (response, _) = infer_part(ctx, healthy, first, None, &request, outcomes).await?;
+        let (response, _) = infer_part(
+            ctx, job_id, "full", healthy, first, None, &request, outcomes,
+        )
+        .await?;
         return response.result.ok_or(Failure::InternalError);
     }
 
@@ -511,8 +568,17 @@ async fn run_inference(
         payload: payload.to_vec(),
         part: v1::Part::First as i32,
     };
-    let (activation, first_worker) =
-        infer_part(ctx, healthy, first, None, &first_request, outcomes).await?;
+    let (activation, first_worker) = infer_part(
+        ctx,
+        job_id,
+        "first",
+        healthy,
+        first,
+        None,
+        &first_request,
+        outcomes,
+    )
+    .await?;
     let preferred_second = match second {
         Some(second) if second != first_worker => second,
         _ => healthy
@@ -531,6 +597,8 @@ async fn run_inference(
     };
     let (response, _) = infer_part(
         ctx,
+        job_id,
+        "second",
         healthy,
         preferred_second,
         Some(first_worker),
@@ -541,8 +609,11 @@ async fn run_inference(
     response.result.ok_or(Failure::InternalError)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn infer_part(
     ctx: &BrokerContext,
+    job_id: &str,
+    part: &str,
     healthy: &[NonZeroU16],
     preferred: NonZeroU16,
     excluded: Option<NonZeroU16>,
@@ -568,16 +639,38 @@ async fn infer_part(
             outcomes.push(true);
             return Err(Failure::InternalError);
         };
-        match client
+        let started = Instant::now();
+        let result = client
             .infer(request.clone(), ctx.config.worker_timeout)
-            .await
-        {
+            .await;
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        match result {
             Ok(response) => {
                 outcomes.push(false);
+                let compute_us = response.response.compute_us;
+                let transfer_us = elapsed_us.saturating_sub(compute_us);
+                crate::trace::attempt(
+                    job_id,
+                    worker.get(),
+                    part,
+                    "ok",
+                    request.payload.len(),
+                    transfer_us,
+                    compute_us,
+                );
                 return Ok((response, worker));
             }
             Err(error) => {
                 outcomes.push(true);
+                crate::trace::attempt(
+                    job_id,
+                    worker.get(),
+                    part,
+                    "err",
+                    request.payload.len(),
+                    elapsed_us,
+                    0,
+                );
                 if let Some(failure) = error.failure() {
                     return Err(failure);
                 }
@@ -594,12 +687,14 @@ async fn finish_success(
     result: InferenceResult,
     outcomes: Vec<bool>,
 ) -> DriverReport {
+    let job_id_str = job_id.get().to_owned();
     let log = Log::CompleteJob(CompleteJob::new(job_id, token, result));
     let Some(response) = write_committed(ctx, log).await else {
         return DriverReport::transient(outcomes);
     };
     match response.data {
         Some(Ok(Reply::Transitioned | Reply::Duplicate | Reply::Created) | Err(_)) => {
+            crate::trace::job_finished(&job_id_str, "complete", None);
             DriverReport::finished(outcomes)
         }
         None => DriverReport::transient(outcomes),
@@ -613,12 +708,15 @@ async fn finish_failure(
     failure: Failure,
     outcomes: Vec<bool>,
 ) -> DriverReport {
+    let job_id_str = job_id.get().to_owned();
+    let reason = failure.to_string();
     let log = Log::FailJob(FailJob::new(job_id, token, failure));
     let Some(response) = write_committed(ctx, log).await else {
         return DriverReport::transient(outcomes);
     };
     match response.data {
         Some(Ok(Reply::Transitioned | Reply::Duplicate | Reply::Created) | Err(_)) => {
+            crate::trace::job_finished(&job_id_str, "fail", Some(&reason));
             DriverReport::finished(outcomes)
         }
         None => DriverReport::transient(outcomes),
@@ -658,8 +756,17 @@ async fn deliver_and_ack(
     let mut permanent_reported = false;
     loop {
         match ctx.callback.deliver(event.clone()).await {
-            Ok(()) => break,
+            Ok(()) => {
+                crate::trace::callback(event.job_id.get(), event.incident_id.get(), "ok", None);
+                break;
+            }
             Err(CallbackError::Permanent(reason)) => {
+                crate::trace::callback(
+                    event.job_id.get(),
+                    event.incident_id.get(),
+                    "permanent",
+                    Some(&reason),
+                );
                 if !permanent_reported {
                     eprintln!(
                         "callback permanently failed for job {}: {reason}",
@@ -668,7 +775,14 @@ async fn deliver_and_ack(
                     permanent_reported = true;
                 }
             }
-            Err(CallbackError::Transient(_)) => {}
+            Err(CallbackError::Transient(reason)) => {
+                crate::trace::callback(
+                    event.job_id.get(),
+                    event.incident_id.get(),
+                    "transient",
+                    Some(&reason),
+                );
+            }
         }
         sleep(delay).await;
         delay = next_callback_delay(delay, max_delay);

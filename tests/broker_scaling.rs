@@ -352,7 +352,7 @@ async fn broker_caps_concurrent_jobs() {
         },
     )
     .expect("broker");
-    let broker_handle = broker.spawn();
+    let broker_handle = broker.spawn(tokio_util::sync::CancellationToken::new());
 
     let expected = JobPhase::Done(InferenceResult::new(true, 90).expect("result"));
     for job_id in &job_ids {

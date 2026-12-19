@@ -263,7 +263,7 @@ async fn broker_runs_submitted_job_to_done() {
         },
     )
     .expect("broker");
-    let broker_handle = broker.spawn();
+    let broker_handle = broker.spawn(tokio_util::sync::CancellationToken::new());
 
     let incident_id = IncidentId::new("incident".into()).expect("incident id");
     let job_id = JobId::new("incident:hash".into()).expect("job id");

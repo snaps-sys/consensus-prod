@@ -421,7 +421,7 @@ async fn start_broker(
         config,
     )
     .expect("broker");
-    broker.spawn()
+    broker.spawn(tokio_util::sync::CancellationToken::new())
 }
 
 async fn submit_named_job(leader: &Raft, tensor_path: &Path, incident: &str, hash: &str) -> JobId {
