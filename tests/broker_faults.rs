@@ -100,6 +100,7 @@ impl Inference for RecordingWorker {
                 payload: vec![],
                 label: true,
                 confidence: 90,
+                compute_us: 0,
             }
         } else {
             v1::InferResponse {
@@ -109,6 +110,7 @@ impl Inference for RecordingWorker {
                 payload: vec![0; 4],
                 label: false,
                 confidence: 0,
+                compute_us: 0,
             }
         };
         Ok(tonic::Response::new(response))
