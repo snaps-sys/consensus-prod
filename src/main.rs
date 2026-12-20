@@ -1,5 +1,5 @@
 use consensus_rs::broker::{Broker, BrokerConfig, CutTable, HttpVisionCallback, WorkerPool};
-use consensus_rs::consensus::{LogStore, Raft, StateMachineStore, TcpNetworkFactory, TcpRpcServer};
+use consensus_rs::consensus::{Raft, TcpNetworkFactory, TcpRpcServer, open_stores};
 use consensus_rs::coordinator::{CoordinatorServer, CoordinatorService};
 use consensus_rs::inference::WorkerClient;
 use std::collections::{BTreeSet, HashMap};
@@ -17,6 +17,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Config {
     node_id: u64,
+    data_dir: PathBuf,
     raft_addr: SocketAddr,
     coordinator_addr: SocketAddr,
     peers: HashMap<u64, String>,
@@ -210,6 +211,10 @@ impl Config {
         let node_id = required_env("CONSENSUS_NODE_ID")?
             .parse()
             .map_err(|_| config_error("invalid CONSENSUS_NODE_ID"))?;
+        let data_dir = PathBuf::from(required_env("CONSENSUS_DATA_DIR")?);
+        if data_dir.as_os_str().is_empty() {
+            return Err(config_error("CONSENSUS_DATA_DIR must be non-empty"));
+        }
         let raft_addr = required_env("CONSENSUS_RAFT_ADDR")?
             .parse()
             .map_err(|_| config_error("invalid CONSENSUS_RAFT_ADDR"))?;
@@ -242,6 +247,7 @@ impl Config {
             parse_optional_f64("CONSENSUS_INITIAL_P_FAIL", broker.initial_p_fail)?;
         Ok(Self {
             node_id,
+            data_dir,
             raft_addr,
             coordinator_addr,
             peers,
@@ -342,13 +348,13 @@ async fn run(config: Config) -> Result<(), BoxError> {
         }
         .validate()?,
     );
-    let store = StateMachineStore::default();
+    let (log_store, store) = open_stores(&config.data_dir.join("raft.redb"))?;
     let network = TcpNetworkFactory::new(config.peers.clone());
     let raft = Raft::build(
         config.node_id,
         raft_config,
         network,
-        LogStore::default(),
+        log_store,
         store.clone(),
     )
     .await?;
@@ -378,7 +384,7 @@ async fn run(config: Config) -> Result<(), BoxError> {
     )?;
     let broker_task = broker.spawn(cancel.clone());
 
-    if config.bootstrap {
+    if config.bootstrap && !raft.is_initialized().await? {
         let members: BTreeSet<u64> = config.peers.keys().copied().collect();
         raft.initialize(members).await?;
     }

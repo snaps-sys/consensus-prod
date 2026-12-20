@@ -1,6 +1,7 @@
-use consensus_rs::consensus::{
-    LogStore, Raft, StateMachineStore, TcpNetworkFactory, TcpRpcServer, TypeConfig,
-};
+mod common;
+
+use common::TempDb;
+use consensus_rs::consensus::{Raft, TcpNetworkFactory, TcpRpcServer, TypeConfig, open_stores};
 use consensus_rs::state::StateMachine;
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError};
@@ -66,12 +67,14 @@ async fn spawn_raft_server() -> (Raft, SocketAddr, JoinHandle<()>) {
         .validate()
         .expect("raft config"),
     );
+    let _db = TempDb::new("tcp-rpc");
+    let (log_store, sm_store) = open_stores(&_db.0).expect("open stores");
     let raft = Raft::build(
         1,
         config,
         TcpNetworkFactory::new(Vec::<(u64, String)>::new()),
-        LogStore::default(),
-        StateMachineStore::default(),
+        log_store,
+        sm_store,
     )
     .await
     .expect("build raft node");

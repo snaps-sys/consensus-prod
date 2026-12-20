@@ -1,4 +1,7 @@
-use consensus_rs::consensus::{LogStore, NodeRegistry, Raft, StateMachineStore, TypeConfig};
+mod common;
+
+use common::TempDb;
+use consensus_rs::consensus::{NodeRegistry, Raft, StateMachineStore, TypeConfig, open_stores};
 use consensus_rs::id::{IncidentId, JobId};
 use consensus_rs::state::{JobPhase, Log};
 use consensus_rs::types::{
@@ -99,13 +102,16 @@ async fn three_node_cluster_commits_job_to_done() {
     let mut nodes = Vec::new();
     let mut stores = Vec::new();
 
+    let mut _dbs = Vec::new();
     for node_id in NODE_IDS {
-        let store = StateMachineStore::default();
+        let db = TempDb::new(&format!("cluster-{node_id}"));
+        let (log_store, store) = open_stores(&db.0).expect("open stores");
+        _dbs.push(db);
         let raft = Raft::build(
             node_id,
             config.clone(),
             registry.factory(),
-            LogStore::default(),
+            log_store,
             store.clone(),
         )
         .await
