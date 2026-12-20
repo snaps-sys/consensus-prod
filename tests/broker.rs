@@ -1,5 +1,8 @@
+mod common;
+
+use common::TempDb;
 use consensus_rs::broker::{Broker, BrokerConfig, CutTable, HttpVisionCallback, WorkerPool};
-use consensus_rs::consensus::{LogStore, NodeRegistry, Raft, StateMachineStore};
+use consensus_rs::consensus::{NodeRegistry, Raft, StateMachineStore, open_stores};
 use consensus_rs::id::{IncidentId, JobId};
 use consensus_rs::inference::v1;
 use consensus_rs::inference::v1::inference_server::{Inference, InferenceServer};
@@ -195,13 +198,16 @@ async fn broker_runs_submitted_job_to_done() {
     let registry = NodeRegistry::default();
     let mut nodes = Vec::new();
     let mut stores = Vec::new();
+    let mut _dbs = Vec::new();
     for node_id in NODE_IDS {
-        let store = StateMachineStore::default();
+        let db = TempDb::new(&format!("broker-{node_id}"));
+        let (log_store, store) = open_stores(&db.0).expect("open stores");
+        _dbs.push(db);
         let raft = Raft::build(
             node_id,
             config.clone(),
             registry.factory(),
-            LogStore::default(),
+            log_store,
             store.clone(),
         )
         .await

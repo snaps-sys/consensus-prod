@@ -1,4 +1,9 @@
-use consensus_rs::consensus::{LogStore, Raft, StateMachineStore, TcpNetworkFactory, TcpRpcServer};
+mod common;
+
+use common::TempDb;
+use consensus_rs::consensus::{
+    Raft, StateMachineStore, TcpNetworkFactory, TcpRpcServer, open_stores,
+};
 use consensus_rs::coordinator::CoordinatorService;
 use consensus_rs::coordinator::v1::coordinator_server::Coordinator;
 use consensus_rs::coordinator::v1::{GetJobRequest, SubmitJobRequest};
@@ -71,19 +76,16 @@ async fn coordinator_and_tcp_raft_cluster_accept_job() {
     let mut nodes = Vec::new();
     let mut stores = Vec::new();
     let mut rpc_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut _dbs = Vec::new();
     for node_id in NODE_IDS {
-        let store = StateMachineStore::default();
+        let db = TempDb::new(&format!("coord-{node_id}"));
+        let (log_store, store) = open_stores(&db.0).expect("open stores");
+        _dbs.push(db);
         let network =
             TcpNetworkFactory::new(addresses.iter().map(|(&id, addr)| (id, addr.to_string())));
-        let raft = Raft::build(
-            node_id,
-            config.clone(),
-            network,
-            LogStore::default(),
-            store.clone(),
-        )
-        .await
-        .expect("build raft node");
+        let raft = Raft::build(node_id, config.clone(), network, log_store, store.clone())
+            .await
+            .expect("build raft node");
         let rpc_server = TcpRpcServer::bind(addresses[&node_id], raft.clone())
             .await
             .expect("bind rpc server");

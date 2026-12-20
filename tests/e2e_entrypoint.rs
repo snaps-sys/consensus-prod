@@ -170,15 +170,21 @@ async fn spawn_callback_server(status: u16) -> CallbackServer {
     }
 }
 
-struct Cluster(Vec<Option<Child>>);
+struct Cluster {
+    children: Vec<Option<Child>>,
+    data_dirs: Vec<PathBuf>,
+}
 
 impl Cluster {
-    fn new(children: Vec<Child>) -> Self {
-        Self(children.into_iter().map(Some).collect())
+    fn new(children: Vec<Child>, data_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            children: children.into_iter().map(Some).collect(),
+            data_dirs,
+        }
     }
 
     fn kill(&mut self, index: usize) {
-        if let Some(mut child) = self.0.get_mut(index).and_then(Option::take) {
+        if let Some(mut child) = self.children.get_mut(index).and_then(Option::take) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -187,9 +193,12 @@ impl Cluster {
 
 impl Drop for Cluster {
     fn drop(&mut self) {
-        for child in self.0.iter_mut().flatten() {
+        for child in self.children.iter_mut().flatten() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        for dir in &self.data_dirs {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -221,6 +230,7 @@ async fn connect_clients(addrs: &[SocketAddr]) -> Vec<CoordinatorClient<Channel>
 #[allow(clippy::too_many_arguments)]
 fn node_command(
     node_id: u64,
+    data_dir: &Path,
     raft_addr: SocketAddr,
     coordinator_addr: SocketAddr,
     peers: &str,
@@ -230,9 +240,11 @@ fn node_command(
     callback_url: &str,
 ) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_consensus-rs"));
+    let _ = std::fs::remove_dir_all(data_dir);
     command
         .env_clear()
         .env("CONSENSUS_NODE_ID", node_id.to_string())
+        .env("CONSENSUS_DATA_DIR", data_dir)
         .env("CONSENSUS_RAFT_ADDR", raft_addr.to_string())
         .env("CONSENSUS_COORDINATOR_ADDR", coordinator_addr.to_string())
         .env("CONSENSUS_PEERS", peers)
@@ -276,12 +288,15 @@ fn spawn_cluster(
         .collect::<Vec<_>>()
         .join(",");
     let workers = format!("1={},2={}", socket_a.display(), socket_b.display());
+    let mut data_dirs = Vec::new();
     let children = (0..NODES)
         .map(|index| {
             let offset = usize::try_from(index).expect("index");
             let node_id = index + 1;
-            node_command(
+            let data_dir = unique_path(&format!("node-{node_id}-data"));
+            let child = node_command(
                 node_id,
+                &data_dir,
                 raft_addrs[offset],
                 coord_addrs[offset],
                 &peers,
@@ -291,10 +306,12 @@ fn spawn_cluster(
                 callback_url,
             )
             .spawn()
-            .expect("spawn coordinator node")
+            .expect("spawn coordinator node");
+            data_dirs.push(data_dir);
+            child
         })
         .collect();
-    Cluster::new(children)
+    Cluster::new(children, data_dirs)
 }
 
 fn write_cuts_table() -> PathBuf {
