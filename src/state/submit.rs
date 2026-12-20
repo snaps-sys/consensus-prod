@@ -4,7 +4,7 @@ use crate::id::RequestId;
 use crate::types::command::SubmitJob;
 use crate::types::entry::EntryContext;
 use crate::types::outcome::Reply;
-use std::collections::hash_map::Entry;
+use std::collections::btree_map::Entry;
 
 /// creates a pending job or dedups an existing job with the same payload hash.
 ///

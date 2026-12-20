@@ -6,7 +6,7 @@ use crate::types::{
     outcome::{Failure, InferenceResult, Outcome, Reply},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -19,13 +19,17 @@ mod submit;
 /// job map mutated only by apply, in log order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateMachine {
-    jobs: HashMap<JobId, Shell>,
+    jobs: BTreeMap<JobId, Shell>,
 }
 
 impl StateMachine {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn from_jobs(jobs: BTreeMap<JobId, Shell>) -> Self {
+        Self { jobs }
     }
 
     #[must_use]
