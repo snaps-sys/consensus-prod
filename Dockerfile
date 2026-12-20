@@ -21,7 +21,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 app \
-    && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin app
+    && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin app \
+    && mkdir -p /data \
+    && chown 1000:1000 /data
 
 COPY --from=builder /usr/local/bin/consensus-rs /usr/local/bin/consensus-rs
 
