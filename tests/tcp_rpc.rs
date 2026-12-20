@@ -69,7 +69,7 @@ async fn spawn_raft_server() -> (Raft, SocketAddr, JoinHandle<()>) {
     let raft = Raft::build(
         1,
         config,
-        TcpNetworkFactory::new(Vec::<(u64, SocketAddr)>::new()),
+        TcpNetworkFactory::new(Vec::<(u64, String)>::new()),
         LogStore::default(),
         StateMachineStore::default(),
     )
@@ -82,7 +82,7 @@ async fn spawn_raft_server() -> (Raft, SocketAddr, JoinHandle<()>) {
     .await
     .expect("bind rpc server");
     let addr = server.local_addr().expect("local address");
-    let task = tokio::spawn(server.run());
+    let task = tokio::spawn(server.run(tokio_util::sync::CancellationToken::new()));
     raft.run();
     (raft, addr, task)
 }
@@ -169,7 +169,7 @@ async fn client_reuses_one_connection_across_concurrent_clients() {
             });
         }
     });
-    let mut factory = TcpNetworkFactory::new([(2, addr)]);
+    let mut factory = TcpNetworkFactory::new([(2, addr.to_string())]);
     let mut first_client = factory.new_client(2, &()).await;
     let mut second_client = factory.new_client(2, &()).await;
     let option = RPCOption::new(Duration::from_secs(2));
@@ -210,7 +210,7 @@ async fn client_reconnects_once_after_server_closes_connection() {
             }
         }
     });
-    let mut factory = TcpNetworkFactory::new([(2, addr)]);
+    let mut factory = TcpNetworkFactory::new([(2, addr.to_string())]);
     let mut client = factory.new_client(2, &()).await;
     let option = RPCOption::new(Duration::from_secs(2));
     let first = client
@@ -313,7 +313,7 @@ async fn full_snapshot_does_not_block_vote_on_shared_connection() {
             });
         }
     });
-    let mut factory = TcpNetworkFactory::new([(2, addr)]);
+    let mut factory = TcpNetworkFactory::new([(2, addr.to_string())]);
     let mut snapshot_client = factory.new_client(2, &()).await;
     let mut vote_client = factory.new_client(2, &()).await;
     let vote: VoteOf<TypeConfig> = Vote::new(1, 1);
@@ -374,7 +374,7 @@ async fn full_snapshot_does_not_block_vote_on_shared_connection() {
 #[tokio::test]
 async fn client_vote_times_out_using_rpc_option_soft_ttl() {
     let (addr, server_task) = spawn_stall_server().await;
-    let mut factory = TcpNetworkFactory::new([(2, addr)]);
+    let mut factory = TcpNetworkFactory::new([(2, addr.to_string())]);
     let mut client = factory.new_client(2, &()).await;
     let started = Instant::now();
     let result = client
@@ -405,7 +405,7 @@ async fn client_vote_times_out_using_rpc_option_soft_ttl() {
 #[tokio::test]
 async fn full_snapshot_honors_cancel_future() {
     let (addr, server_task) = spawn_stall_server().await;
-    let mut factory = TcpNetworkFactory::new([(2, addr)]);
+    let mut factory = TcpNetworkFactory::new([(2, addr.to_string())]);
     let mut client = factory.new_client(2, &()).await;
     let vote: VoteOf<TypeConfig> = Vote::new(1, 1);
     let snapshot = SnapshotOf::<TypeConfig, StateMachine> {

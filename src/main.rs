@@ -8,19 +8,23 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 
 type BoxError = Box<dyn std::error::Error>;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Config {
     node_id: u64,
     raft_addr: SocketAddr,
     coordinator_addr: SocketAddr,
-    peers: HashMap<u64, SocketAddr>,
+    peers: HashMap<u64, String>,
     coordinator_peers: HashMap<u64, String>,
     workers: Vec<(NonZeroU16, PathBuf)>,
     cuts_path: PathBuf,
     callback_url: String,
+    callback_token: Option<String>,
     bootstrap: bool,
     worker_connect_timeout: Duration,
     broker: BrokerConfig,
@@ -37,7 +41,7 @@ fn required_env(key: &str) -> Result<String, BoxError> {
     std::env::var(key).map_err(|_| config_error(format!("missing env {key}")))
 }
 
-fn parse_peers(value: &str) -> Result<HashMap<u64, SocketAddr>, BoxError> {
+fn parse_peers(value: &str) -> Result<HashMap<u64, String>, BoxError> {
     let mut peers = HashMap::new();
     for entry in value
         .split(',')
@@ -50,19 +54,17 @@ fn parse_peers(value: &str) -> Result<HashMap<u64, SocketAddr>, BoxError> {
         let id: u64 = id
             .parse()
             .map_err(|_| config_error(format!("invalid peer id {id}")))?;
-        let address: SocketAddr = address
-            .parse()
-            .map_err(|_| config_error(format!("invalid peer address {address}")))?;
         if peers.contains_key(&id) {
             return Err(config_error(format!("duplicate peer id {id}")));
         }
-        peers.insert(id, address);
+        validate_host_port_for("peer", address)?;
+        peers.insert(id, address.to_string());
     }
     Ok(peers)
 }
 
 fn valid_hostname(host: &str) -> bool {
-    if host.is_empty() {
+    if host.is_empty() || host.len() > 253 {
         return false;
     }
     if host.parse::<Ipv4Addr>().is_ok() {
@@ -79,42 +81,44 @@ fn valid_hostname(host: &str) -> bool {
     })
 }
 
-fn invalid_host_port(address: &str) -> BoxError {
-    config_error(format!("invalid coordinator peer address {address}"))
+fn invalid_host_port_for(kind: &str, address: &str) -> BoxError {
+    config_error(format!("invalid {kind} address {address}"))
 }
 
-fn validate_host_port(address: &str) -> Result<(), BoxError> {
+fn validate_host_port_for(kind: &str, address: &str) -> Result<(), BoxError> {
     let port = if let Some(rest) = address.strip_prefix('[') {
         let (host, rest) = rest
             .split_once(']')
-            .ok_or_else(|| invalid_host_port(address))?;
+            .ok_or_else(|| invalid_host_port_for(kind, address))?;
         if host.is_empty() {
-            return Err(config_error("empty coordinator peer address"));
+            return Err(config_error(format!("empty {kind} address")));
         }
         if host.parse::<Ipv6Addr>().is_err() {
-            return Err(invalid_host_port(address));
+            return Err(invalid_host_port_for(kind, address));
         }
         rest.strip_prefix(':')
-            .ok_or_else(|| invalid_host_port(address))?
+            .ok_or_else(|| invalid_host_port_for(kind, address))?
     } else {
         let (host, port) = address
             .split_once(':')
-            .ok_or_else(|| invalid_host_port(address))?;
+            .ok_or_else(|| invalid_host_port_for(kind, address))?;
         if host.is_empty() {
-            return Err(config_error("empty coordinator peer address"));
+            return Err(config_error(format!("empty {kind} address")));
         }
         if !valid_hostname(host) {
-            return Err(invalid_host_port(address));
+            return Err(invalid_host_port_for(kind, address));
         }
         port
     };
     if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(invalid_host_port(address));
+        return Err(invalid_host_port_for(kind, address));
     }
-    let port: u16 = port.parse().map_err(|_| invalid_host_port(address))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| invalid_host_port_for(kind, address))?;
     if port == 0 {
         return Err(config_error(format!(
-            "coordinator peer port must be nonzero: {address}"
+            "{kind} port must be nonzero: {address}"
         )));
     }
     Ok(())
@@ -139,7 +143,7 @@ fn parse_coordinator_peers(value: Option<String>) -> Result<HashMap<u64, String>
         if address.is_empty() {
             return Err(config_error("empty coordinator peer address"));
         }
-        validate_host_port(address)?;
+        validate_host_port_for("coordinator peer", address)?;
         if peers.contains_key(&id) {
             return Err(config_error(format!("duplicate coordinator peer id {id}")));
         }
@@ -219,6 +223,9 @@ impl Config {
         let workers = parse_workers(&required_env("CONSENSUS_WORKERS")?)?;
         let cuts_path = PathBuf::from(required_env("CONSENSUS_CUTS")?);
         let callback_url = required_env("CONSENSUS_CALLBACK_URL")?;
+        let callback_token = std::env::var("CONSENSUS_CALLBACK_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty());
         let bootstrap = std::env::var("CONSENSUS_BOOTSTRAP")
             .is_ok_and(|value| matches!(value.as_str(), "1" | "true"));
         let worker_connect_timeout = Duration::from_secs(parse_optional_u64(
@@ -244,6 +251,7 @@ impl Config {
             workers,
             cuts_path,
             callback_url,
+            callback_token,
             bootstrap,
             worker_connect_timeout,
             broker,
@@ -287,9 +295,43 @@ async fn connect_worker(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), BoxError> {
-    let config = Config::from_env()?;
+const COORDINATOR_SERVICE: &str = "coordinator.v1.Coordinator";
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+async fn join_with_timeout(name: &str, mut handle: JoinHandle<()>) {
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut handle)
+        .await
+        .is_err()
+    {
+        eprintln!("{name} did not exit within {SHUTDOWN_TIMEOUT:?}; aborting");
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+async fn run(config: Config) -> Result<(), BoxError> {
     let raft_config = Arc::new(
         openraft::Config {
             heartbeat_interval: 100,
@@ -310,9 +352,10 @@ async fn main() -> Result<(), BoxError> {
         store.clone(),
     )
     .await?;
+    let cancel = CancellationToken::new();
     let rpc_server = TcpRpcServer::bind(config.raft_addr, raft.clone()).await?;
     raft.run();
-    let _rpc_task = tokio::spawn(rpc_server.run());
+    let rpc_task = tokio::spawn(rpc_server.run(cancel.clone()));
 
     let mut clients = Vec::new();
     for (worker_id, socket_path) in &config.workers {
@@ -321,10 +364,10 @@ async fn main() -> Result<(), BoxError> {
     let pool = WorkerPool::new(clients)?;
     let cuts_csv = std::fs::read_to_string(&config.cuts_path)?;
     let cuts = CutTable::parse_csv(&cuts_csv)?;
-    let callback = Arc::new(HttpVisionCallback::new(
-        &config.callback_url,
-        Duration::from_secs(5),
-    )?);
+    let callback = Arc::new(
+        HttpVisionCallback::new(&config.callback_url, Duration::from_secs(5))?
+            .with_token(config.callback_token)?,
+    );
     let broker = Broker::new(
         raft.clone(),
         store.clone(),
@@ -333,12 +376,21 @@ async fn main() -> Result<(), BoxError> {
         callback,
         config.broker,
     )?;
-    let _broker_task = broker.spawn();
+    let broker_task = broker.spawn(cancel.clone());
 
     if config.bootstrap {
         let members: BTreeSet<u64> = config.peers.keys().copied().collect();
         raft.initialize(members).await?;
     }
+
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_service_status("", tonic_health::ServingStatus::Serving)
+        .await;
+    health_reporter
+        .set_service_status(COORDINATOR_SERVICE, tonic_health::ServingStatus::Serving)
+        .await;
+    let shutdown_reporter = health_reporter.clone();
 
     let service = CoordinatorService::new(
         raft.clone(),
@@ -346,28 +398,67 @@ async fn main() -> Result<(), BoxError> {
         Arc::new(config.coordinator_peers),
     );
     let coordinator = CoordinatorServer::new(service);
-    Server::builder()
+    let serve_result = Server::builder()
+        .add_service(health_service)
         .add_service(coordinator)
-        .serve(config.coordinator_addr)
-        .await?;
+        .serve_with_shutdown(config.coordinator_addr, async move {
+            shutdown_signal().await;
+            shutdown_reporter
+                .set_service_status("", tonic_health::ServingStatus::NotServing)
+                .await;
+            shutdown_reporter
+                .set_service_status(COORDINATOR_SERVICE, tonic_health::ServingStatus::NotServing)
+                .await;
+        })
+        .await;
+
+    cancel.cancel();
+    join_with_timeout("broker", broker_task).await;
+    if let Err(error) = raft.shutdown().await {
+        eprintln!("raft shutdown failed: {error}");
+    }
+    join_with_timeout("raft rpc server", rpc_task).await;
+    serve_result?;
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), BoxError> {
+    let config = Config::from_env()?;
+    let trace_guard = consensus_rs::trace::init_from_env().await?;
+    let run_result = run(config).await;
+    if let Some(guard) = trace_guard {
+        guard.shutdown().await?;
+    }
+    run_result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    fn localhost(port: u16) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
-    }
 
     #[test]
     fn parses_peers() {
         let peers = parse_peers("1=127.0.0.1:5001, 2=127.0.0.1:5002").expect("peers");
         assert_eq!(peers.len(), 2);
-        assert_eq!(peers.get(&1), Some(&localhost(5001)));
-        assert_eq!(peers.get(&2), Some(&localhost(5002)));
+        assert_eq!(peers.get(&1).map(String::as_str), Some("127.0.0.1:5001"));
+        assert_eq!(peers.get(&2).map(String::as_str), Some("127.0.0.1:5002"));
+    }
+
+    #[test]
+    fn parses_dns_peer_hostname() {
+        let peers = parse_peers("1=cons-1:6001,2=localhost:5001").expect("dns peer");
+        assert_eq!(peers.get(&1).map(String::as_str), Some("cons-1:6001"));
+        assert_eq!(peers.get(&2).map(String::as_str), Some("localhost:5001"));
+    }
+
+    #[test]
+    fn rejects_invalid_peer_addresses() {
+        for value in ["1=", "1=:5001", "1=host:", "1=host:0"] {
+            assert!(parse_peers(value).is_err(), "expected {value:?} to fail");
+        }
+        let too_long = format!("1={}:5001", "a".repeat(254));
+        assert!(parse_peers(&too_long).is_err());
     }
 
     #[test]

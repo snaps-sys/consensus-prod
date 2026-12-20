@@ -1,16 +1,15 @@
 use crate::broker::callback::{CallbackError, CallbackEvent, CallbackFuture, VisionCallback};
+use reqwest::header::HeaderValue;
+use reqwest::{Client, Url};
 use serde_json::json;
 use std::fmt;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 #[derive(Debug, Clone)]
 pub struct HttpVisionCallback {
-    host: String,
-    port: u16,
-    base_path: String,
-    timeout: Duration,
+    client: Client,
+    base_url: Url,
+    token: Option<HeaderValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,59 +25,64 @@ impl std::error::Error for UrlError {}
 
 impl HttpVisionCallback {
     /// # Errors
-    /// returns an error for non-http URLs or malformed host/port.
+    /// returns an error for invalid or non-http(s) URLs, missing host, or client build failure.
     pub fn new(url: &str, timeout: Duration) -> Result<Self, UrlError> {
-        // shortcut: http only; add a TLS-capable client if achtung is exposed over https.
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| UrlError("callback URL must start with http://".into()))?;
-        let (authority, path) = match rest.split_once('/') {
-            Some((authority, path)) => (authority, format!("/{path}")),
-            None => (rest, String::new()),
-        };
-        let (host, port) = parse_authority(authority)?;
+        let base_url =
+            Url::parse(url).map_err(|error| UrlError(format!("invalid callback URL: {error}")))?;
+        if !matches!(base_url.scheme(), "http" | "https") {
+            return Err(UrlError("callback URL must use http or https".into()));
+        }
+        if base_url.host_str().is_none() {
+            return Err(UrlError("callback URL has no host".into()));
+        }
+        let client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| UrlError(format!("failed to build callback client: {error}")))?;
         Ok(Self {
-            host,
-            port,
-            base_path: path.trim_end_matches('/').to_string(),
-            timeout,
+            client,
+            base_url,
+            token: None,
         })
     }
 
-    async fn patch(&self, event: &CallbackEvent) -> Result<(), CallbackError> {
-        let body = callback_body(event)?;
-        let incident = encode_segment(event.incident_id.get());
-        let path = format!("{}/api/v1/incidents/{incident}/vision", self.base_path);
-        let host_header = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
+    /// validates and attaches an optional bearer token header.
+    ///
+    /// # Errors
+    /// returns an error if the token contains whitespace, control bytes, or non-ASCII characters.
+    pub fn with_token(mut self, token: Option<String>) -> Result<Self, UrlError> {
+        self.token = match token.filter(|value| !value.is_empty()) {
+            Some(value) => Some(validate_bearer_token(&value)?),
+            None => None,
         };
-        let request = format!(
-            "PATCH {path} HTTP/1.1\r\nHost: {host_header}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.port,
-            body.len()
-        );
-        tokio::time::timeout(self.timeout, async {
-            let mut stream = TcpStream::connect((self.host.as_str(), self.port))
-                .await
-                .map_err(|error| {
-                    CallbackError::Transient(format!("callback connect failed: {error}"))
-                })?;
-            stream
-                .write_all(request.as_bytes())
-                .await
-                .map_err(|error| {
-                    CallbackError::Transient(format!("callback write failed: {error}"))
-                })?;
-            stream.write_all(body.as_bytes()).await.map_err(|error| {
-                CallbackError::Transient(format!("callback write failed: {error}"))
-            })?;
-            let status = read_status(&mut stream).await?;
-            classify_status(status)
-        })
-        .await
-        .map_err(|_| CallbackError::Transient("callback timed out".into()))?
+        Ok(self)
+    }
+
+    fn endpoint(&self, incident_id: &str) -> Result<Url, CallbackError> {
+        let mut url = self.base_url.clone();
+        let mut segments = url.path_segments_mut().map_err(|()| {
+            CallbackError::Permanent("callback URL cannot accept path segments".into())
+        })?;
+        segments.pop_if_empty();
+        segments.extend(["api", "v1", "incidents", incident_id, "vision"]);
+        drop(segments);
+        Ok(url)
+    }
+
+    async fn patch(&self, event: &CallbackEvent) -> Result<(), CallbackError> {
+        let url = self.endpoint(event.incident_id.get())?;
+        let mut request = self.client.patch(url).json(&callback_body(event));
+        if let Some(token) = &self.token {
+            request = request.header(reqwest::header::AUTHORIZATION, token.clone());
+        }
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                CallbackError::Transient("callback timed out".into())
+            } else {
+                CallbackError::Transient(format!("callback request failed: {error}"))
+            }
+        })?;
+        classify_status(response.status().as_u16())
     }
 }
 
@@ -88,39 +92,20 @@ impl VisionCallback for HttpVisionCallback {
     }
 }
 
-fn parse_authority(authority: &str) -> Result<(String, u16), UrlError> {
-    if authority.is_empty() {
-        return Err(UrlError("callback URL has no host".into()));
+fn validate_bearer_token(token: &str) -> Result<HeaderValue, UrlError> {
+    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(UrlError(
+            "callback token must contain only printable non-whitespace ASCII characters".into(),
+        ));
     }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, after)) = rest.split_once(']') else {
-            return Err(UrlError("callback URL has invalid IPv6 host".into()));
-        };
-        let port = if after.is_empty() {
-            80
-        } else if let Some(port) = after.strip_prefix(':') {
-            port.parse::<u16>()
-                .map_err(|_| UrlError("callback URL has invalid port".into()))?
-        } else {
-            return Err(UrlError("callback URL has invalid authority".into()));
-        };
-        (host.to_string(), port)
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| UrlError("callback URL has invalid port".into()))?;
-        (host.to_string(), port)
-    } else {
-        (authority.to_string(), 80)
-    };
-    if host.is_empty() {
-        return Err(UrlError("callback URL has no host".into()));
-    }
-    Ok((host, port))
+    let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| UrlError("callback token is not a valid HTTP header value".into()))?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
-fn callback_body(event: &CallbackEvent) -> Result<String, CallbackError> {
-    let value = match &event.outcome {
+fn callback_body(event: &CallbackEvent) -> serde_json::Value {
+    match &event.outcome {
         crate::types::outcome::Outcome::Success(result) => json!({
             "job_id": event.job_id.get(),
             "status": "tagged",
@@ -132,9 +117,7 @@ fn callback_body(event: &CallbackEvent) -> Result<String, CallbackError> {
             "status": "failed",
             "failure_reason": failure.to_string(),
         }),
-    };
-    serde_json::to_string(&value)
-        .map_err(|error| CallbackError::Permanent(format!("callback encode failed: {error}")))
+    }
 }
 
 fn classify_status(status: u16) -> Result<(), CallbackError> {
@@ -149,53 +132,6 @@ fn classify_status(status: u16) -> Result<(), CallbackError> {
         }
     };
     Err(error(format!("callback returned HTTP {status}")))
-}
-
-fn encode_segment(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push('%');
-            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-    }
-    encoded
-}
-
-async fn read_status(stream: &mut TcpStream) -> Result<u16, CallbackError> {
-    let mut response = Vec::new();
-    let mut buffer = [0u8; 512];
-    loop {
-        let read = stream
-            .read(&mut buffer)
-            .await
-            .map_err(|error| CallbackError::Transient(format!("callback read failed: {error}")))?;
-        if read == 0 {
-            break;
-        }
-        response.extend_from_slice(&buffer[..read]);
-        if response.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-        if response.len() > 8192 {
-            return Err(CallbackError::Permanent(
-                "callback response headers too large".into(),
-            ));
-        }
-    }
-    let line = response
-        .split(|byte| *byte == b'\n')
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .ok_or_else(|| CallbackError::Permanent("callback response has no status line".into()))?;
-    line.split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| CallbackError::Permanent("callback response status is invalid".into()))
 }
 
 #[cfg(test)]
@@ -242,5 +178,45 @@ mod tests {
         for status in [300, 301, 302, 399, 600] {
             assert_permanent(status);
         }
+    }
+
+    #[test]
+    fn with_token_validates_bearer_header() {
+        let base = HttpVisionCallback::new("http://127.0.0.1:8080", Duration::from_secs(1))
+            .expect("callback");
+        assert!(base.clone().with_token(None).expect("none").token.is_none());
+        assert!(
+            base.clone()
+                .with_token(Some(String::new()))
+                .expect("empty")
+                .token
+                .is_none()
+        );
+        let with = base
+            .clone()
+            .with_token(Some("secret-token".into()))
+            .expect("valid token");
+        let header = with.token.expect("header present");
+        assert!(header.is_sensitive());
+        assert_eq!(header.to_str().expect("ascii"), "Bearer secret-token");
+
+        for bad in ["bad\r\nX-Inject: 1", "bad\ntoken", "bad token", "héllo"] {
+            assert!(
+                base.clone().with_token(Some(bad.into())).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_appends_encoded_incident_segment() {
+        let cb =
+            HttpVisionCallback::new("https://achtung.local:8443/prefix/", Duration::from_secs(1))
+                .expect("https callback");
+        let url = cb.endpoint("inc/1 2").expect("url");
+        assert_eq!(
+            url.as_str(),
+            "https://achtung.local:8443/prefix/api/v1/incidents/inc%2F1%202/vision"
+        );
     }
 }

@@ -50,6 +50,7 @@ impl Inference for FakeWorker {
                 payload: vec![],
                 label: true,
                 confidence: 90,
+                compute_us: 0,
             }
         } else {
             v1::InferResponse {
@@ -59,6 +60,7 @@ impl Inference for FakeWorker {
                 payload: vec![0; 4],
                 label: false,
                 confidence: 0,
+                compute_us: 0,
             }
         };
         Ok(tonic::Response::new(response))
@@ -261,7 +263,7 @@ async fn broker_runs_submitted_job_to_done() {
         },
     )
     .expect("broker");
-    let broker_handle = broker.spawn();
+    let broker_handle = broker.spawn(tokio_util::sync::CancellationToken::new());
 
     let incident_id = IncidentId::new("incident".into()).expect("incident id");
     let job_id = JobId::new("incident:hash".into()).expect("job id");

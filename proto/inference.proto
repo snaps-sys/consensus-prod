@@ -32,4 +32,5 @@ message InferResponse {
   bytes payload = 4;
   bool label = 5;       // full-model (cut = 0) and PART_SECOND responses, binary classifier output
   uint32 confidence = 6; // full-model (cut = 0) and PART_SECOND responses, 1..=100
+  uint64 compute_us = 7; // pure worker model forward time in microseconds (0 if unmeasured)
 }
