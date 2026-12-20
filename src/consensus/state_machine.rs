@@ -1,28 +1,32 @@
-use super::{TypeConfig, entry_context};
+use super::{
+    SM_JOBS_TABLE, SM_META_TABLE, SM_SNAPSHOT_TABLE, TypeConfig, db_err, decode_json, encode_json,
+    entry_context, run_blocking,
+};
 use crate::id::JobId;
 use crate::state::{Log, Shell, StateMachine};
 use futures_util::TryStreamExt;
 use openraft::OptionalSend;
-use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
+use openraft::alias::{LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::entry::EntryPayload;
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
+use redb::{Database, ReadableDatabase, ReadableTable};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
+const LAST_APPLIED_KEY: &str = "last_applied";
+const MEMBERSHIP_KEY: &str = "membership";
+const REVISION_KEY: &str = "revision";
+const SNAPSHOT_KEY: &str = "current";
+
+/// durable `redb`-backed state machine store with an in-memory read mirror.
 #[derive(Clone)]
 pub struct StateMachineStore {
+    db: Arc<Database>,
     inner: Arc<Mutex<StateMachineInner>>,
     applied_tx: watch::Sender<u64>,
-}
-
-impl Default for StateMachineStore {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(StateMachineInner::default())),
-            applied_tx: watch::channel(0).0,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -34,7 +38,95 @@ struct StateMachineInner {
     revision: u64,
 }
 
+fn read_opt_json<T: serde::de::DeserializeOwned>(
+    table: &redb::ReadOnlyTable<&str, &[u8]>,
+    key: &str,
+) -> io::Result<Option<T>> {
+    table
+        .get(key)
+        .map_err(db_err)?
+        .map(|guard| decode_json(guard.value()))
+        .transpose()
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSnapshot {
+    meta: SnapshotMetaOf<TypeConfig>,
+    snapshot: StateMachine,
+}
+
+fn entry_trace_meta(
+    payload: &EntryPayload<Log, MembershipOf<TypeConfig>>,
+) -> (&'static str, Option<String>) {
+    match payload {
+        EntryPayload::Blank => ("blank", None),
+        EntryPayload::Membership(_) => ("membership", None),
+        EntryPayload::Normal(log) => match log {
+            Log::SubmitJob(cmd) => ("submit_job", Some(cmd.job_id.get().to_owned())),
+            Log::ClaimJob(cmd) => ("claim_job", Some(cmd.job_id.get().to_owned())),
+            Log::CompleteJob(cmd) => ("complete_job", Some(cmd.job_id.get().to_owned())),
+            Log::FailJob(cmd) => ("fail_job", Some(cmd.job_id.get().to_owned())),
+            Log::AckCallback(cmd) => ("ack_callback", Some(cmd.job_id.get().to_owned())),
+        },
+    }
+}
+
+fn job_key_for_log(payload: &EntryPayload<Log, MembershipOf<TypeConfig>>) -> Option<JobId> {
+    match payload {
+        EntryPayload::Normal(log) => Some(match log {
+            Log::SubmitJob(cmd) => cmd.job_id.clone(),
+            Log::ClaimJob(cmd) => cmd.job_id.clone(),
+            Log::CompleteJob(cmd) => cmd.job_id.clone(),
+            Log::FailJob(cmd) => cmd.job_id.clone(),
+            Log::AckCallback(cmd) => cmd.job_id.clone(),
+        }),
+        EntryPayload::Blank | EntryPayload::Membership(_) => None,
+    }
+}
+
 impl StateMachineStore {
+    pub(crate) fn open(db: Arc<Database>) -> io::Result<Self> {
+        let read_txn = db.begin_read().map_err(db_err)?;
+        let meta = read_txn.open_table(SM_META_TABLE).map_err(db_err)?;
+        let jobs_table = read_txn.open_table(SM_JOBS_TABLE).map_err(db_err)?;
+        let snap_table = read_txn.open_table(SM_SNAPSHOT_TABLE).map_err(db_err)?;
+
+        let last_applied: Option<LogIdOf<TypeConfig>> = read_opt_json(&meta, LAST_APPLIED_KEY)?;
+        let membership: StoredMembershipOf<TypeConfig> =
+            read_opt_json(&meta, MEMBERSHIP_KEY)?.unwrap_or_default();
+        let revision: u64 = read_opt_json(&meta, REVISION_KEY)?.unwrap_or(0);
+        let current_snapshot: Option<SnapshotOf<TypeConfig, StateMachine>> =
+            read_opt_json::<StoredSnapshot>(&snap_table, SNAPSHOT_KEY)?.map(|stored| SnapshotOf::<
+                TypeConfig,
+                StateMachine,
+            > {
+                meta: stored.meta,
+                snapshot: stored.snapshot,
+            });
+
+        let mut jobs = BTreeMap::new();
+        for item in jobs_table.iter().map_err(db_err)? {
+            let (key, value) = item.map_err(db_err)?;
+            let job_id = JobId::new(key.value().to_owned())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty job id key"))?;
+            let shell: Shell = decode_json(value.value())?;
+            jobs.insert(job_id, shell);
+        }
+
+        let inner = StateMachineInner {
+            last_applied,
+            membership,
+            state: StateMachine::from_jobs(jobs),
+            current_snapshot,
+            revision,
+        };
+        Ok(Self {
+            db,
+            inner: Arc::new(Mutex::new(inner)),
+            applied_tx: watch::channel(revision).0,
+        })
+    }
+
     fn lock(&self) -> io::Result<MutexGuard<'_, StateMachineInner>> {
         self.inner
             .lock()
@@ -76,19 +168,91 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
     async fn build_snapshot(
         &mut self,
     ) -> Result<SnapshotOf<TypeConfig, Self::SnapshotData>, io::Error> {
-        let mut inner = self.lock()?;
+        let (last_applied, membership, state) = {
+            let inner = self.lock()?;
+            (
+                inner.last_applied,
+                inner.membership.clone(),
+                inner.state.clone(),
+            )
+        };
         let meta = SnapshotMetaOf::<TypeConfig> {
-            last_log_id: inner.last_applied,
-            last_membership: inner.membership.clone(),
+            last_log_id: last_applied,
+            last_membership: membership,
         };
-        // shortcut: snapshots clone state in memory; TCP transport serializes via serde_json, snapshot persistence is still absent
         let snapshot = SnapshotOf::<TypeConfig, Self::SnapshotData> {
-            meta: meta.clone(),
-            snapshot: inner.state.clone(),
+            meta,
+            snapshot: state,
         };
-        inner.current_snapshot = Some(snapshot.clone());
+        let encoded = encode_json(&StoredSnapshot {
+            meta: snapshot.meta.clone(),
+            snapshot: snapshot.snapshot.clone(),
+        })?;
+        let db = Arc::clone(&self.db);
+        run_blocking(move || {
+            let write_txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut table = write_txn.open_table(SM_SNAPSHOT_TABLE).map_err(db_err)?;
+                table
+                    .insert(SNAPSHOT_KEY, encoded.as_slice())
+                    .map_err(db_err)?;
+            }
+            write_txn.commit().map_err(db_err)
+        })
+        .await?;
+        self.lock()?.current_snapshot = Some(snapshot.clone());
         Ok(snapshot)
     }
+}
+
+struct TraceRecord {
+    log_index: u64,
+    log_term: u64,
+    kind: &'static str,
+    job_id: Option<String>,
+    result: &'static str,
+    revision: u64,
+}
+
+async fn persist_apply_batch(
+    db: Arc<Database>,
+    dirty_ids: BTreeSet<JobId>,
+    staged_state: &StateMachine,
+    last_applied: Option<&LogIdOf<TypeConfig>>,
+    membership: &StoredMembershipOf<TypeConfig>,
+    revision: u64,
+) -> io::Result<()> {
+    let mut dirty_jobs = Vec::with_capacity(dirty_ids.len());
+    for job_id in dirty_ids {
+        if let Some(shell) = staged_state.get(&job_id) {
+            dirty_jobs.push((job_id.get().to_owned(), encode_json(shell)?));
+        }
+    }
+    let encoded_applied = last_applied.map(encode_json).transpose()?;
+    let encoded_membership = encode_json(membership)?;
+    let encoded_revision = encode_json(&revision)?;
+
+    run_blocking(move || {
+        let write_txn = db.begin_write().map_err(db_err)?;
+        {
+            let mut jobs = write_txn.open_table(SM_JOBS_TABLE).map_err(db_err)?;
+            for (key, bytes) in dirty_jobs {
+                jobs.insert(key.as_str(), bytes.as_slice())
+                    .map_err(db_err)?;
+            }
+            let mut meta = write_txn.open_table(SM_META_TABLE).map_err(db_err)?;
+            if let Some(bytes) = encoded_applied {
+                meta.insert(LAST_APPLIED_KEY, bytes.as_slice())
+                    .map_err(db_err)?;
+            }
+            meta.insert(MEMBERSHIP_KEY, encoded_membership.as_slice())
+                .map_err(db_err)?;
+            meta.insert(REVISION_KEY, encoded_revision.as_slice())
+                .map_err(db_err)?;
+        }
+        write_txn.commit().map_err(db_err)
+    })
+    .await
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachineStore {
@@ -108,63 +272,103 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             + Unpin
             + OptionalSend,
     {
-        while let Some((entry, responder)) = entries.try_next().await? {
+        let mut batch = Vec::new();
+        while let Some(item) = entries.try_next().await? {
+            batch.push(item);
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        // shortcut: clones job map per apply batch; switch to a touched-key overlay if job count grows large
+        let (mut staged_state, mut last_applied, mut membership, mut revision) = {
+            let inner = self.lock()?;
+            (
+                inner.state.clone(),
+                inner.last_applied,
+                inner.membership.clone(),
+                inner.revision,
+            )
+        };
+        let trace_enabled = crate::trace::enabled();
+        let mut dirty_ids = BTreeSet::new();
+        let mut replies = Vec::with_capacity(batch.len());
+        let mut traces = Vec::new();
+
+        for (entry, responder) in batch {
             let log_id = entry.log_id;
             let payload = entry.payload;
-            let trace_enabled = crate::trace::enabled();
-            let (kind, job_id) = if trace_enabled {
-                match &payload {
-                    EntryPayload::Blank => ("blank", None),
-                    EntryPayload::Membership(_) => ("membership", None),
-                    EntryPayload::Normal(log) => match log {
-                        Log::SubmitJob(cmd) => ("submit_job", Some(cmd.job_id.get().to_owned())),
-                        Log::ClaimJob(cmd) => ("claim_job", Some(cmd.job_id.get().to_owned())),
-                        Log::CompleteJob(cmd) => {
-                            ("complete_job", Some(cmd.job_id.get().to_owned()))
-                        }
-                        Log::FailJob(cmd) => ("fail_job", Some(cmd.job_id.get().to_owned())),
-                        Log::AckCallback(cmd) => {
-                            ("ack_callback", Some(cmd.job_id.get().to_owned()))
-                        }
-                    },
+            let trace_meta = trace_enabled.then(|| entry_trace_meta(&payload));
+            let maybe_job_id = job_key_for_log(&payload);
+            let response = match payload {
+                EntryPayload::Blank => None,
+                EntryPayload::Membership(new_membership) => {
+                    membership =
+                        StoredMembershipOf::<TypeConfig>::new(Some(log_id), new_membership);
+                    None
                 }
-            } else {
-                ("", None)
-            };
-            let (response, revision) = {
-                let mut inner = self.lock()?;
-                let response = match payload {
-                    EntryPayload::Blank => None,
-                    EntryPayload::Membership(membership) => {
-                        inner.membership =
-                            StoredMembershipOf::<TypeConfig>::new(Some(log_id), membership);
-                        None
+                EntryPayload::Normal(log) => {
+                    let result =
+                        entry_context(log_id).and_then(|context| staged_state.apply(context, log));
+                    if result.is_ok()
+                        && let Some(job_id) = maybe_job_id
+                    {
+                        dirty_ids.insert(job_id);
                     }
-                    EntryPayload::Normal(log) => Some(
-                        entry_context(log_id).and_then(|context| inner.state.apply(context, log)),
-                    ),
-                };
-                // committed entries stay applied even when the job transition rejects them
-                inner.last_applied = Some(log_id);
-                inner.revision += 1;
-                (response, inner.revision)
+                    Some(result)
+                }
             };
-            if trace_enabled {
+            // committed entries stay applied even when the job transition rejects them
+            last_applied = Some(log_id);
+            revision += 1;
+            if let Some((kind, job_id)) = trace_meta {
                 let result = match &response {
                     None => "none",
                     Some(Ok(_)) => "ok",
                     Some(Err(_)) => "err",
                 };
-                crate::trace::apply(
-                    log_id.index,
-                    log_id.committed_leader_id().term,
+                traces.push(TraceRecord {
+                    log_index: log_id.index,
+                    log_term: log_id.committed_leader_id().term,
                     kind,
-                    job_id.as_deref(),
+                    job_id,
                     result,
                     revision,
-                );
+                });
             }
-            self.applied_tx.send_replace(revision);
+            replies.push((responder, response));
+        }
+
+        let db = Arc::clone(&self.db);
+        persist_apply_batch(
+            db,
+            dirty_ids,
+            &staged_state,
+            last_applied.as_ref(),
+            &membership,
+            revision,
+        )
+        .await?;
+
+        {
+            let mut inner = self.lock()?;
+            inner.state = staged_state;
+            inner.last_applied = last_applied;
+            inner.membership = membership;
+            inner.revision = revision;
+        }
+        self.applied_tx.send_replace(revision);
+        for trace in traces {
+            crate::trace::apply(
+                trace.log_index,
+                trace.log_term,
+                trace.kind,
+                trace.job_id.as_deref(),
+                trace.result,
+                trace.revision,
+            );
+        }
+        for (responder, response) in replies {
             if let Some(responder) = responder {
                 responder.send(response);
             }
@@ -181,19 +385,68 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         meta: &SnapshotMetaOf<TypeConfig>,
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
-        let revision = {
+        let next_revision = self.lock()?.revision + 1;
+        let full_snapshot = SnapshotOf::<TypeConfig, Self::SnapshotData> {
+            meta: meta.clone(),
+            snapshot: snapshot.clone(),
+        };
+        let mut encoded_jobs = Vec::new();
+        for (job_id, shell) in snapshot.jobs() {
+            encoded_jobs.push((job_id.get().to_owned(), encode_json(shell)?));
+        }
+        let encoded_applied = meta.last_log_id.as_ref().map(encode_json).transpose()?;
+        let encoded_membership = encode_json(&meta.last_membership)?;
+        let encoded_revision = encode_json(&next_revision)?;
+        let encoded_snapshot = encode_json(&StoredSnapshot {
+            meta: full_snapshot.meta.clone(),
+            snapshot: full_snapshot.snapshot.clone(),
+        })?;
+
+        let db = Arc::clone(&self.db);
+        run_blocking(move || {
+            let write_txn = db.begin_write().map_err(db_err)?;
+            {
+                let mut jobs = write_txn.open_table(SM_JOBS_TABLE).map_err(db_err)?;
+                jobs.retain(|_, _| false).map_err(db_err)?;
+                for (key, bytes) in encoded_jobs {
+                    jobs.insert(key.as_str(), bytes.as_slice())
+                        .map_err(db_err)?;
+                }
+                let mut meta_table = write_txn.open_table(SM_META_TABLE).map_err(db_err)?;
+                match encoded_applied {
+                    Some(bytes) => {
+                        meta_table
+                            .insert(LAST_APPLIED_KEY, bytes.as_slice())
+                            .map_err(db_err)?;
+                    }
+                    None => {
+                        meta_table.remove(LAST_APPLIED_KEY).map_err(db_err)?;
+                    }
+                }
+                meta_table
+                    .insert(MEMBERSHIP_KEY, encoded_membership.as_slice())
+                    .map_err(db_err)?;
+                meta_table
+                    .insert(REVISION_KEY, encoded_revision.as_slice())
+                    .map_err(db_err)?;
+                let mut snap_table = write_txn.open_table(SM_SNAPSHOT_TABLE).map_err(db_err)?;
+                snap_table
+                    .insert(SNAPSHOT_KEY, encoded_snapshot.as_slice())
+                    .map_err(db_err)?;
+            }
+            write_txn.commit().map_err(db_err)
+        })
+        .await?;
+
+        {
             let mut inner = self.lock()?;
-            inner.state = snapshot.clone();
+            inner.state = snapshot;
             inner.last_applied = meta.last_log_id;
             inner.membership = meta.last_membership.clone();
-            inner.current_snapshot = Some(SnapshotOf::<TypeConfig, Self::SnapshotData> {
-                meta: meta.clone(),
-                snapshot,
-            });
-            inner.revision += 1;
-            inner.revision
-        };
-        self.applied_tx.send_replace(revision);
+            inner.current_snapshot = Some(full_snapshot);
+            inner.revision = next_revision;
+        }
+        self.applied_tx.send_replace(next_revision);
         Ok(())
     }
 
