@@ -427,9 +427,25 @@ async fn dispatch_request(raft: &Raft, request: RpcRequest) -> RpcResponse {
     }
 }
 
+#[derive(Copy, Clone)]
+enum Lane {
+    Control,
+    Replication,
+}
+
 struct Peer {
     addr: String,
-    connection: AsyncMutex<Option<TcpStream>>,
+    control: AsyncMutex<Option<TcpStream>>,
+    replication: AsyncMutex<Option<TcpStream>>,
+}
+
+impl Peer {
+    fn lane(&self, lane: Lane) -> &AsyncMutex<Option<TcpStream>> {
+        match lane {
+            Lane::Control => &self.control,
+            Lane::Replication => &self.replication,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -447,7 +463,8 @@ impl TcpNetworkFactory {
                     id,
                     Arc::new(Peer {
                         addr: addr.into(),
-                        connection: AsyncMutex::new(None),
+                        control: AsyncMutex::new(None),
+                        replication: AsyncMutex::new(None),
                     }),
                 )
             })
@@ -499,6 +516,7 @@ async fn exchange(stream: &mut TcpStream, request: &RpcRequest) -> Result<RpcRes
 impl TcpNetwork {
     async fn call(
         &self,
+        lane: Lane,
         request: &RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, CallError> {
@@ -507,7 +525,7 @@ impl TcpNetwork {
             .as_ref()
             .ok_or_else(|| CallError::Transport("peer address is not configured".to_string()))?;
         tokio::time::timeout(timeout, async move {
-            let mut connection = peer.connection.lock().await;
+            let mut connection = peer.lane(lane).lock().await;
             let mut retried = false;
             loop {
                 let mut stream = match connection.take() {
@@ -603,7 +621,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let timeout = option.soft_ttl();
         let request = RpcRequest::AppendEntries(rpc);
-        match self.call(&request, timeout).await {
+        match self.call(Lane::Replication, &request, timeout).await {
             Ok(RpcResponse::AppendEntries(result)) => result
                 .map(AppendResult::from)
                 .map_err(|error| rpc_error(&error)),
@@ -619,7 +637,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let timeout = option.soft_ttl();
         let request = RpcRequest::Vote(rpc);
-        match self.call(&request, timeout).await {
+        match self.call(Lane::Control, &request, timeout).await {
             Ok(RpcResponse::Vote(result)) => result.map_err(|error| rpc_error(&error)),
             Ok(_) => Err(rpc_error(&"unexpected vote response")),
             Err(error) => Err(self.rpc_error(RPCTypes::Vote, timeout, error)),
@@ -633,7 +651,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let timeout = option.soft_ttl();
         let request = RpcRequest::PreVote(rpc);
-        match self.call(&request, timeout).await {
+        match self.call(Lane::Control, &request, timeout).await {
             Ok(RpcResponse::PreVote(result)) => result.map_err(|error| rpc_error(&error)),
             Ok(_) => Err(rpc_error(&"unexpected pre_vote response")),
             Err(error) => Err(self.rpc_error(RPCTypes::PreVote, timeout, error)),
@@ -682,7 +700,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
         let timeout = option.soft_ttl();
         let request = RpcRequest::TransferLeader(request);
-        match self.call(&request, timeout).await {
+        match self.call(Lane::Control, &request, timeout).await {
             Ok(RpcResponse::TransferLeader(result)) => result.map_err(|error| rpc_error(&error)),
             Ok(_) => Err(rpc_error(&"unexpected transfer_leader response")),
             Err(error) => Err(self.rpc_error(RPCTypes::TransferLeader, timeout, error)),

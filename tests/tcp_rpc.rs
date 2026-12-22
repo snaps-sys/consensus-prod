@@ -447,3 +447,74 @@ async fn full_snapshot_honors_cancel_future() {
     }
     server_task.abort();
 }
+
+#[tokio::test]
+async fn append_entries_does_not_block_vote_on_shared_peer() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let addr = listener.local_addr().expect("local address");
+    let append_accepted = Arc::new(AtomicUsize::new(0));
+    let append_count = Arc::clone(&append_accepted);
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let append_count = Arc::clone(&append_count);
+            tokio::spawn(async move {
+                while let Ok(payload) = read_raw_frame(&mut stream).await {
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+                        break;
+                    };
+                    if value.get("AppendEntries").is_some() {
+                        append_count.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                    }
+                    if value.get("Vote").is_none() {
+                        break;
+                    }
+                    let response = vote_response_payload(Vote::new(1, 1));
+                    if write_raw_frame(&mut stream, &response).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let mut factory = TcpNetworkFactory::new([(2, addr.to_string())]);
+    let mut append_client = factory.new_client(2, &()).await;
+    let mut vote_client = factory.new_client(2, &()).await;
+    let append_task = tokio::spawn(async move {
+        append_client
+            .append_entries(
+                openraft::raft::AppendEntriesRequest {
+                    vote: Vote::new(1, 1),
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                },
+                RPCOption::new(Duration::from_secs(5)),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while append_accepted.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("append connection accepted");
+
+    let vote_result = tokio::time::timeout(
+        Duration::from_secs(1),
+        vote_client.vote(
+            vote_request(1, 10),
+            RPCOption::new(Duration::from_millis(200)),
+        ),
+    )
+    .await
+    .expect("vote must not block behind stalled append_entries")
+    .expect("vote result");
+    assert!(vote_result.vote_granted);
+
+    append_task.abort();
+    server_task.abort();
+}
