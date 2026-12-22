@@ -126,7 +126,7 @@ async fn coordinator_and_tcp_raft_cluster_accept_job() {
         job_id: "incident:hash".into(),
         incident_id: "incident".into(),
         photo_path: "/tmp/photo.png".into(),
-        trace_id: String::new(),
+        trace_id: "trace-123".into(),
     };
     let rejected = services[follower_index]
         .submit_job(Request::new(request()))
@@ -167,6 +167,14 @@ async fn coordinator_and_tcp_raft_cluster_accept_job() {
     assert_eq!(pending.cut_k, 0);
 
     let job_id = consensus_rs::id::JobId::new("incident:hash".into()).expect("job id");
+    assert_eq!(
+        stores[leader_index]
+            .job(&job_id)
+            .expect("job lookup")
+            .expect("job present")
+            .trace_id(),
+        Some("trace-123")
+    );
     let two_workers = Workers::new(
         Some(NonZeroU16::new(1).expect("worker id")),
         Some(NonZeroU16::new(2).expect("worker id")),
@@ -302,4 +310,47 @@ async fn coordinator_and_tcp_raft_cluster_accept_job() {
     for node in &nodes {
         node.shutdown().await.expect("shutdown node");
     }
+}
+
+#[tokio::test]
+async fn submit_job_rejects_fatal_or_shutdown_raft_without_redirect_mask() {
+    let config = Arc::new(
+        Config {
+            heartbeat_interval: 50,
+            election_timeout_min: 200,
+            election_timeout_max: 400,
+            ..Config::default()
+        }
+        .validate()
+        .expect("raft config"),
+    );
+    let db = TempDb::new("coord-shutdown");
+    let (log_store, store) = open_stores(&db.0).expect("open stores");
+    let raft = Raft::build(
+        1,
+        config,
+        TcpNetworkFactory::new(std::iter::empty::<(u64, String)>()),
+        log_store,
+        store.clone(),
+    )
+    .await
+    .expect("build raft");
+    raft.run();
+    raft.initialize(BTreeSet::from([1]))
+        .await
+        .expect("initialize single node");
+    wait_for_leader(std::slice::from_ref(&raft)).await;
+    let service = CoordinatorService::new(raft.clone(), store, Arc::new(HashMap::new()));
+    raft.shutdown().await.expect("shutdown");
+
+    let status = service
+        .submit_job(Request::new(SubmitJobRequest {
+            job_id: "inc:shutdown".into(),
+            incident_id: "inc".into(),
+            photo_path: "/tmp/photo.png".into(),
+            trace_id: String::new(),
+        }))
+        .await
+        .expect_err("shutdown raft node must return Unavailable, not redirect");
+    assert_eq!(status.code(), tonic::Code::Unavailable);
 }
