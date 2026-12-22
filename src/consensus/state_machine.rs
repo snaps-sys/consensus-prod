@@ -1,6 +1,6 @@
 use super::{
     SM_JOBS_TABLE, SM_META_TABLE, SM_SNAPSHOT_TABLE, TypeConfig, db_err, decode_json, encode_json,
-    entry_context, run_blocking,
+    entry_context, read_opt_json, run_blocking,
 };
 use crate::id::JobId;
 use crate::state::{Log, Shell, StateMachine};
@@ -20,6 +20,7 @@ const LAST_APPLIED_KEY: &str = "last_applied";
 const MEMBERSHIP_KEY: &str = "membership";
 const REVISION_KEY: &str = "revision";
 const SNAPSHOT_KEY: &str = "current";
+const SNAPSHOT_LAST_LOG_ID_KEY: &str = "last_log_id";
 
 /// durable `redb`-backed state machine store with an in-memory read mirror.
 #[derive(Clone)]
@@ -38,21 +39,26 @@ struct StateMachineInner {
     revision: u64,
 }
 
-fn read_opt_json<T: serde::de::DeserializeOwned>(
-    table: &redb::ReadOnlyTable<&str, &[u8]>,
-    key: &str,
-) -> io::Result<Option<T>> {
-    table
-        .get(key)
-        .map_err(db_err)?
-        .map(|guard| decode_json(guard.value()))
-        .transpose()
-}
-
 #[derive(Serialize, Deserialize)]
 struct StoredSnapshot {
     meta: SnapshotMetaOf<TypeConfig>,
     snapshot: StateMachine,
+}
+
+#[derive(Deserialize)]
+struct SnapshotMetaOnly {
+    meta: SnapshotMetaOf<TypeConfig>,
+}
+
+fn read_snapshot_last_log_id(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> io::Result<Option<LogIdOf<TypeConfig>>> {
+    if let Some(last_log_id) =
+        read_opt_json::<LogIdOf<TypeConfig>>(table, SNAPSHOT_LAST_LOG_ID_KEY)?
+    {
+        return Ok(Some(last_log_id));
+    }
+    Ok(read_opt_json::<SnapshotMetaOnly>(table, SNAPSHOT_KEY)?.and_then(|s| s.meta.last_log_id))
 }
 
 fn entry_trace_meta(
@@ -61,25 +67,13 @@ fn entry_trace_meta(
     match payload {
         EntryPayload::Blank => ("blank", None),
         EntryPayload::Membership(_) => ("membership", None),
-        EntryPayload::Normal(log) => match log {
-            Log::SubmitJob(cmd) => ("submit_job", Some(cmd.job_id.get().to_owned())),
-            Log::ClaimJob(cmd) => ("claim_job", Some(cmd.job_id.get().to_owned())),
-            Log::CompleteJob(cmd) => ("complete_job", Some(cmd.job_id.get().to_owned())),
-            Log::FailJob(cmd) => ("fail_job", Some(cmd.job_id.get().to_owned())),
-            Log::AckCallback(cmd) => ("ack_callback", Some(cmd.job_id.get().to_owned())),
-        },
+        EntryPayload::Normal(log) => (log.kind(), Some(log.job_id().get().to_owned())),
     }
 }
 
 fn job_key_for_log(payload: &EntryPayload<Log, MembershipOf<TypeConfig>>) -> Option<JobId> {
     match payload {
-        EntryPayload::Normal(log) => Some(match log {
-            Log::SubmitJob(cmd) => cmd.job_id.clone(),
-            Log::ClaimJob(cmd) => cmd.job_id.clone(),
-            Log::CompleteJob(cmd) => cmd.job_id.clone(),
-            Log::FailJob(cmd) => cmd.job_id.clone(),
-            Log::AckCallback(cmd) => cmd.job_id.clone(),
-        }),
+        EntryPayload::Normal(log) => Some(log.job_id().clone()),
         EntryPayload::Blank | EntryPayload::Membership(_) => None,
     }
 }
@@ -160,6 +154,33 @@ impl StateMachineStore {
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.applied_tx.subscribe()
     }
+
+    /// stages only jobs touched by `batch` so `apply` stays O(|batch|) instead of cloning the full map.
+    fn stage_batch(&self, batch: &[EntryResponder<TypeConfig>]) -> io::Result<StagedBatch> {
+        let inner = self.lock()?;
+        let mut staged_jobs = BTreeMap::new();
+        for (entry, _) in batch {
+            if let Some(job_id) = job_key_for_log(&entry.payload)
+                && !staged_jobs.contains_key(&job_id)
+                && let Some(shell) = inner.state.get(&job_id)
+            {
+                staged_jobs.insert(job_id, shell.clone());
+            }
+        }
+        Ok(StagedBatch {
+            state: StateMachine::from_jobs(staged_jobs),
+            last_applied: inner.last_applied,
+            membership: inner.membership.clone(),
+            revision: inner.revision,
+        })
+    }
+}
+
+struct StagedBatch {
+    state: StateMachine,
+    last_applied: Option<LogIdOf<TypeConfig>>,
+    membership: StoredMembershipOf<TypeConfig>,
+    revision: u64,
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
@@ -188,19 +209,47 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             meta: snapshot.meta.clone(),
             snapshot: snapshot.snapshot.clone(),
         })?;
+        let new_last_log_id = snapshot.meta.last_log_id;
+        let encoded_last_log_id = new_last_log_id.as_ref().map(encode_json).transpose()?;
         let db = Arc::clone(&self.db);
-        run_blocking(move || {
+        let written = run_blocking(move || {
             let write_txn = db.begin_write().map_err(db_err)?;
-            {
+            let updated = {
                 let mut table = write_txn.open_table(SM_SNAPSHOT_TABLE).map_err(db_err)?;
-                table
-                    .insert(SNAPSHOT_KEY, encoded.as_slice())
-                    .map_err(db_err)?;
-            }
-            write_txn.commit().map_err(db_err)
+                let existing = read_snapshot_last_log_id(&table)?;
+                if new_last_log_id >= existing {
+                    table
+                        .insert(SNAPSHOT_KEY, encoded.as_slice())
+                        .map_err(db_err)?;
+                    match encoded_last_log_id {
+                        Some(bytes) => {
+                            table
+                                .insert(SNAPSHOT_LAST_LOG_ID_KEY, bytes.as_slice())
+                                .map_err(db_err)?;
+                        }
+                        None => {
+                            table.remove(SNAPSHOT_LAST_LOG_ID_KEY).map_err(db_err)?;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            write_txn.commit().map_err(db_err)?;
+            Ok(updated)
         })
         .await?;
-        self.lock()?.current_snapshot = Some(snapshot.clone());
+        if written {
+            let mut inner = self.lock()?;
+            let existing = inner
+                .current_snapshot
+                .as_ref()
+                .and_then(|stored| stored.meta.last_log_id);
+            if new_last_log_id >= existing {
+                inner.current_snapshot = Some(snapshot.clone());
+            }
+        }
         Ok(snapshot)
     }
 }
@@ -216,7 +265,7 @@ struct TraceRecord {
 
 async fn persist_apply_batch(
     db: Arc<Database>,
-    dirty_ids: BTreeSet<JobId>,
+    dirty_ids: &BTreeSet<JobId>,
     staged_state: &StateMachine,
     last_applied: Option<&LogIdOf<TypeConfig>>,
     membership: &StoredMembershipOf<TypeConfig>,
@@ -224,7 +273,7 @@ async fn persist_apply_batch(
 ) -> io::Result<()> {
     let mut dirty_jobs = Vec::with_capacity(dirty_ids.len());
     for job_id in dirty_ids {
-        if let Some(shell) = staged_state.get(&job_id) {
+        if let Some(shell) = staged_state.get(job_id) {
             dirty_jobs.push((job_id.get().to_owned(), encode_json(shell)?));
         }
     }
@@ -280,16 +329,12 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             return Ok(());
         }
 
-        // shortcut: clones job map per apply batch; switch to a touched-key overlay if job count grows large
-        let (mut staged_state, mut last_applied, mut membership, mut revision) = {
-            let inner = self.lock()?;
-            (
-                inner.state.clone(),
-                inner.last_applied,
-                inner.membership.clone(),
-                inner.revision,
-            )
-        };
+        let StagedBatch {
+            state: mut staged_state,
+            mut last_applied,
+            mut membership,
+            mut revision,
+        } = self.stage_batch(&batch)?;
         let trace_enabled = crate::trace::enabled();
         let mut dirty_ids = BTreeSet::new();
         let mut replies = Vec::with_capacity(batch.len());
@@ -342,7 +387,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let db = Arc::clone(&self.db);
         persist_apply_batch(
             db,
-            dirty_ids,
+            &dirty_ids,
             &staged_state,
             last_applied.as_ref(),
             &membership,
@@ -352,7 +397,11 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 
         {
             let mut inner = self.lock()?;
-            inner.state = staged_state;
+            for job_id in dirty_ids {
+                if let Some(shell) = staged_state.get(&job_id) {
+                    inner.state.insert(job_id, shell.clone());
+                }
+            }
             inner.last_applied = last_applied;
             inner.membership = membership;
             inner.revision = revision;
@@ -413,11 +462,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                         .map_err(db_err)?;
                 }
                 let mut meta_table = write_txn.open_table(SM_META_TABLE).map_err(db_err)?;
-                match encoded_applied {
+                match encoded_applied.as_deref() {
                     Some(bytes) => {
-                        meta_table
-                            .insert(LAST_APPLIED_KEY, bytes.as_slice())
-                            .map_err(db_err)?;
+                        meta_table.insert(LAST_APPLIED_KEY, bytes).map_err(db_err)?;
                     }
                     None => {
                         meta_table.remove(LAST_APPLIED_KEY).map_err(db_err)?;
@@ -433,6 +480,18 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 snap_table
                     .insert(SNAPSHOT_KEY, encoded_snapshot.as_slice())
                     .map_err(db_err)?;
+                match encoded_applied.as_deref() {
+                    Some(bytes) => {
+                        snap_table
+                            .insert(SNAPSHOT_LAST_LOG_ID_KEY, bytes)
+                            .map_err(db_err)?;
+                    }
+                    None => {
+                        snap_table
+                            .remove(SNAPSHOT_LAST_LOG_ID_KEY)
+                            .map_err(db_err)?;
+                    }
+                }
             }
             write_txn.commit().map_err(db_err)
         })

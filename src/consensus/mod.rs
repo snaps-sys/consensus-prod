@@ -11,7 +11,7 @@ use crate::types::entry::{EntryContext, LeaseToken};
 use crate::types::outcome::Reply;
 use openraft::alias::LogIdOf;
 use openraft::vote::RaftLeaderId;
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io;
 use std::path::Path;
@@ -39,6 +39,17 @@ pub(crate) fn encode_json<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 
 pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     serde_json::from_slice(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+pub(crate) fn read_opt_json<T: DeserializeOwned>(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> io::Result<Option<T>> {
+    table
+        .get(key)
+        .map_err(db_err)?
+        .map(|guard| decode_json(guard.value()))
+        .transpose()
 }
 
 pub(crate) async fn run_blocking<T, F>(task: F) -> io::Result<T>

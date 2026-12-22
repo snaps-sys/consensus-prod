@@ -1,6 +1,6 @@
 use super::{
     LOG_META_TABLE, LOG_TABLE, TypeConfig, VOTE_TABLE, db_err, decode_json, encode_json,
-    run_blocking,
+    read_opt_json, run_blocking,
 };
 use openraft::OptionalSend;
 use openraft::alias::{EntryOf, LogIdOf, VoteOf};
@@ -27,43 +27,8 @@ impl LogStore {
     }
 }
 
-fn read_opt_json<T: serde::de::DeserializeOwned>(
-    table: &redb::ReadOnlyTable<&str, &[u8]>,
-    key: &str,
-) -> io::Result<Option<T>> {
-    table
-        .get(key)
-        .map_err(db_err)?
-        .map(|guard| decode_json(guard.value()))
-        .transpose()
-}
-
-fn read_opt_json_rw<T: serde::de::DeserializeOwned>(
-    table: &redb::Table<'_, &str, &[u8]>,
-    key: &str,
-) -> io::Result<Option<T>> {
-    table
-        .get(key)
-        .map_err(db_err)?
-        .map(|guard| decode_json(guard.value()))
-        .transpose()
-}
-
 fn read_last_log_id(
-    table: &redb::ReadOnlyTable<u64, &[u8]>,
-) -> io::Result<Option<LogIdOf<TypeConfig>>> {
-    table
-        .last()
-        .map_err(db_err)?
-        .map(|(_, guard)| {
-            let entry: EntryOf<TypeConfig> = decode_json(guard.value())?;
-            Ok(entry.log_id)
-        })
-        .transpose()
-}
-
-fn read_last_log_id_rw(
-    table: &redb::Table<'_, u64, &[u8]>,
+    table: &impl ReadableTable<u64, &'static [u8]>,
 ) -> io::Result<Option<LogIdOf<TypeConfig>>> {
     table
         .last()
@@ -191,6 +156,10 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<EntryOf<TypeConfig>> = entries.into_iter().collect();
+        if entries.is_empty() {
+            callback.io_completed(Ok(()));
+            return Ok(());
+        }
         let db = Arc::clone(&self.db);
         let result = run_blocking(move || {
             let write_txn = db.begin_write().map_err(db_err)?;
@@ -199,8 +168,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 let mut logs = write_txn.open_table(LOG_TABLE).map_err(db_err)?;
                 // raft only checks the last log id, so a gap would corrupt recovery
                 let last_purged: Option<LogIdOf<TypeConfig>> =
-                    read_opt_json_rw(&meta, LAST_PURGED_KEY)?;
-                let mut expected = read_last_log_id_rw(&logs)?
+                    read_opt_json(&meta, LAST_PURGED_KEY)?;
+                let mut expected = read_last_log_id(&logs)?
                     .and_then(|id| id.index().checked_add(1))
                     .or_else(|| last_purged.and_then(|id| id.index().checked_add(1)));
 
@@ -271,7 +240,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             {
                 let mut meta = write_txn.open_table(LOG_META_TABLE).map_err(db_err)?;
                 let last_purged: Option<LogIdOf<TypeConfig>> =
-                    read_opt_json_rw(&meta, LAST_PURGED_KEY)?;
+                    read_opt_json(&meta, LAST_PURGED_KEY)?;
                 if last_purged.is_some_and(|purged| purged > log_id) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
