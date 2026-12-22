@@ -13,7 +13,8 @@ pub struct SubmitJob {
     pub(crate) incident_id: IncidentId,
     pub(crate) payload_hash: String,
     pub(crate) photo_path: PathBuf,
-    // TODO trace_id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trace_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -22,6 +23,8 @@ struct SubmitJobRaw {
     incident_id: IncidentId,
     payload_hash: String,
     photo_path: PathBuf,
+    #[serde(default)]
+    trace_id: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for SubmitJob {
@@ -30,13 +33,14 @@ impl<'de> Deserialize<'de> for SubmitJob {
         D: serde::Deserializer<'de>,
     {
         let raw = SubmitJobRaw::deserialize(deserializer)?;
-        Self::new(
+        Ok(Self::new(
             raw.job_id,
             raw.incident_id,
             raw.payload_hash,
             raw.photo_path,
         )
-        .map_err(serde::de::Error::custom)
+        .map_err(serde::de::Error::custom)?
+        .with_trace_id(raw.trace_id))
     }
 }
 
@@ -60,7 +64,14 @@ impl SubmitJob {
             incident_id,
             payload_hash,
             photo_path,
+            trace_id: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_trace_id(mut self, trace_id: Option<String>) -> Self {
+        self.trace_id = trace_id.filter(|value| !value.is_empty());
+        self
     }
 }
 
@@ -72,7 +83,6 @@ pub struct ClaimJob {
     pub(crate) expected_lease_token: Option<LeaseToken>,
     pub(crate) workers: Workers,
     pub(crate) cut_k: KCut,
-    // TODO trace_id
 }
 
 #[derive(Deserialize)]
@@ -122,7 +132,6 @@ impl ClaimJob {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckCallback {
     pub(crate) job_id: JobId,
-    // TODO trace_id
 }
 
 impl AckCallback {
@@ -138,7 +147,6 @@ pub struct CompleteJob {
     pub(crate) job_id: JobId,
     pub(crate) token: LeaseToken,
     pub(crate) result: InferenceResult,
-    // TODO trace_id
 }
 
 impl CompleteJob {
@@ -158,7 +166,6 @@ pub struct FailJob {
     pub(crate) job_id: JobId,
     pub(crate) token: LeaseToken,
     pub(crate) fail_reason: Failure,
-    // TODO trace_id
 }
 
 impl FailJob {

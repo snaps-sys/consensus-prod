@@ -32,6 +32,10 @@ impl StateMachine {
         Self { jobs }
     }
 
+    pub(crate) fn insert(&mut self, job_id: JobId, shell: Shell) {
+        self.jobs.insert(job_id, shell);
+    }
+
     #[must_use]
     pub fn get(&self, job_id: &JobId) -> Option<&Shell> {
         self.jobs.get(job_id)
@@ -66,6 +70,8 @@ pub struct Shell {
     phase: JobPhase,
     #[serde(default)]
     cut_k: Option<KCut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trace_id: Option<String>,
 }
 
 impl Shell {
@@ -98,6 +104,11 @@ impl Shell {
     pub fn cut_k(&self) -> Option<KCut> {
         self.cut_k
     }
+
+    #[must_use]
+    pub fn trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref()
+    }
 }
 
 /// replicated command payload; entry context travels beside it.
@@ -109,6 +120,30 @@ pub enum Log {
     AckCallback(AckCallback),
     FailJob(FailJob),
     // Prunejobs, TODO
+}
+
+impl Log {
+    #[must_use]
+    pub fn job_id(&self) -> &JobId {
+        match self {
+            Self::SubmitJob(cmd) => &cmd.job_id,
+            Self::ClaimJob(cmd) => &cmd.job_id,
+            Self::CompleteJob(cmd) => &cmd.job_id,
+            Self::FailJob(cmd) => &cmd.job_id,
+            Self::AckCallback(cmd) => &cmd.job_id,
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SubmitJob(_) => "submit_job",
+            Self::ClaimJob(_) => "claim_job",
+            Self::CompleteJob(_) => "complete_job",
+            Self::FailJob(_) => "fail_job",
+            Self::AckCallback(_) => "ack_callback",
+        }
+    }
 }
 
 impl fmt::Display for Log {

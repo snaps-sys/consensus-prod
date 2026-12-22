@@ -20,6 +20,7 @@ pub(super) fn apply(
         incident_id,
         payload_hash,
         photo_path,
+        trace_id,
     } = cmd;
 
     match state.jobs.entry(job_id) {
@@ -31,6 +32,7 @@ pub(super) fn apply(
                 payload_hash,
                 phase: JobPhase::Pending,
                 cut_k: None,
+                trace_id,
             });
             Ok(Reply::Created)
         }
