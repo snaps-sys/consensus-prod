@@ -42,7 +42,7 @@ fn required_env(key: &str) -> Result<String, BoxError> {
     std::env::var(key).map_err(|_| config_error(format!("missing env {key}")))
 }
 
-fn parse_peers(value: &str) -> Result<HashMap<u64, String>, BoxError> {
+fn parse_peer_map(kind: &str, value: &str) -> Result<HashMap<u64, String>, BoxError> {
     let mut peers = HashMap::new();
     for entry in value
         .split(',')
@@ -51,17 +51,24 @@ fn parse_peers(value: &str) -> Result<HashMap<u64, String>, BoxError> {
     {
         let (id, address) = entry
             .split_once('=')
-            .ok_or_else(|| config_error(format!("invalid peer entry {entry}")))?;
+            .ok_or_else(|| config_error(format!("invalid {kind} entry {entry}")))?;
         let id: u64 = id
             .parse()
-            .map_err(|_| config_error(format!("invalid peer id {id}")))?;
-        if peers.contains_key(&id) {
-            return Err(config_error(format!("duplicate peer id {id}")));
+            .map_err(|_| config_error(format!("invalid {kind} id {id}")))?;
+        if address.is_empty() {
+            return Err(config_error(format!("empty {kind} address")));
         }
-        validate_host_port_for("peer", address)?;
+        validate_host_port_for(kind, address)?;
+        if peers.contains_key(&id) {
+            return Err(config_error(format!("duplicate {kind} id {id}")));
+        }
         peers.insert(id, address.to_string());
     }
     Ok(peers)
+}
+
+fn parse_peers(value: &str) -> Result<HashMap<u64, String>, BoxError> {
+    parse_peer_map("peer", value)
 }
 
 fn valid_hostname(host: &str) -> bool {
@@ -126,31 +133,10 @@ fn validate_host_port_for(kind: &str, address: &str) -> Result<(), BoxError> {
 }
 
 fn parse_coordinator_peers(value: Option<String>) -> Result<HashMap<u64, String>, BoxError> {
-    let mut peers = HashMap::new();
-    let Some(value) = value else {
-        return Ok(peers);
-    };
-    for entry in value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
-        let (id, address) = entry
-            .split_once('=')
-            .ok_or_else(|| config_error(format!("invalid coordinator peer entry {entry}")))?;
-        let id: u64 = id
-            .parse()
-            .map_err(|_| config_error(format!("invalid coordinator peer id {id}")))?;
-        if address.is_empty() {
-            return Err(config_error("empty coordinator peer address"));
-        }
-        validate_host_port_for("coordinator peer", address)?;
-        if peers.contains_key(&id) {
-            return Err(config_error(format!("duplicate coordinator peer id {id}")));
-        }
-        peers.insert(id, address.to_string());
+    match value {
+        Some(value) => parse_peer_map("coordinator peer", &value),
+        None => Ok(HashMap::new()),
     }
-    Ok(peers)
 }
 
 fn parse_workers(value: &str) -> Result<Vec<(NonZeroU16, PathBuf)>, BoxError> {

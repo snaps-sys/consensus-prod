@@ -1,5 +1,4 @@
 //! Optional non-blocking JSONL trace emitter gated behind `CONSENSUS_TRACE_FILE`.
-/// we need a refactor to a more modular design, but this is a quick and dirty implementation for now.
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
