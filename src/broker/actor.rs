@@ -12,13 +12,18 @@ use crate::types::entry::{KCut, LeaseToken, Workers};
 use crate::types::outcome::{Failure, InferenceResult, Outcome, Reply};
 use futures_util::FutureExt;
 use openraft::async_runtime::WatchReceiver;
+use openraft::errors::RaftError;
 use openraft::raft::ClientWriteResponse;
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
 use std::num::NonZeroU16;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -26,6 +31,9 @@ use tokio_util::sync::CancellationToken;
 const P_FAIL_ALPHA: f64 = 0.2;
 const P_FAIL_MIN: f64 = 0.01;
 const P_FAIL_MAX: f64 = 0.99;
+const MAX_HEALTH_CACHE_TTL: Duration = Duration::from_millis(500);
+
+type HealthSnapshot = Option<(Instant, Arc<[NonZeroU16]>)>;
 
 fn validate_config(config: &BrokerConfig) -> Result<(), BrokerError> {
     if config.max_attempts == 0
@@ -90,6 +98,7 @@ struct BrokerContext {
     cuts: Arc<CutTable>,
     callback: Arc<dyn VisionCallback>,
     config: BrokerConfig,
+    next_worker: AtomicUsize,
 }
 
 pub struct Broker {
@@ -122,6 +131,7 @@ impl Broker {
                 cuts: Arc::new(cuts),
                 callback,
                 config,
+                next_worker: AtomicUsize::new(0),
             }),
         })
     }
@@ -131,9 +141,62 @@ impl Broker {
         tokio::spawn(self.run(cancel))
     }
 
+    fn spawn_health_probe(
+        &self,
+        cancel: CancellationToken,
+    ) -> (watch::Receiver<HealthSnapshot>, Arc<Notify>, JoinHandle<()>) {
+        let (health_tx, health_rx) = watch::channel::<HealthSnapshot>(None);
+        let probe_notify = Arc::new(Notify::new());
+        let ctx = Arc::clone(&self.ctx);
+        let notify = Arc::clone(&probe_notify);
+        let probe_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = notify.notified() => {}
+                }
+                let workers = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    workers = ctx.pool.healthy_workers(ctx.config.health_timeout) => workers,
+                };
+                health_tx.send_replace(Some((Instant::now(), workers.into())));
+            }
+        });
+        (health_rx, probe_notify, probe_task)
+    }
+
+    fn resolve_healthy(
+        &self,
+        cached_health: HealthSnapshot,
+        now: Instant,
+        probe_notify: &Notify,
+    ) -> Option<Arc<[NonZeroU16]>> {
+        if let Some((checked_at, workers)) = cached_health {
+            let max_ttl = self.ctx.config.health_timeout.min(MAX_HEALTH_CACHE_TTL);
+            let ttl = if workers.is_empty() {
+                self.ctx.config.retry_delay.min(max_ttl)
+            } else {
+                max_ttl
+            };
+            if now.duration_since(checked_at) >= ttl {
+                probe_notify.notify_one();
+                // Wait for the fresh probe when the stale cache was empty so newly healthy
+                // workers dispatch immediately instead of waiting another retry_delay.
+                if workers.is_empty() {
+                    return None;
+                }
+            }
+            Some(workers)
+        } else {
+            probe_notify.notify_one();
+            None
+        }
+    }
+
     pub async fn run(self, cancel: CancellationToken) {
         let mut applied = self.ctx.store.subscribe();
         let mut metrics = self.ctx.raft.metrics();
+        let (mut health_rx, probe_notify, probe_task) = self.spawn_health_probe(cancel.clone());
         let mut tasks: JoinSet<(JobId, DriverReport)> = JoinSet::new();
         let mut in_flight: HashSet<JobId> = HashSet::new();
         let mut inference_in_flight: HashSet<JobId> = HashSet::new();
@@ -172,6 +235,7 @@ impl Broker {
             }
 
             if let Some(current_term) = leader {
+                let cached_health = health_rx.borrow().clone();
                 self.schedule(
                     &mut tasks,
                     &mut in_flight,
@@ -179,23 +243,25 @@ impl Broker {
                     &mut retry_at,
                     current_term,
                     p_fail,
-                )
-                .await;
+                    cached_health,
+                    &probe_notify,
+                );
             }
 
             let next_retry = retry_at.values().copied().min();
             tokio::select! {
-                () = cancel.cancelled() => {
-                    tasks.abort_all();
-                    while tasks.join_next().await.is_some() {}
-                    break;
-                }
+                () = cancel.cancelled() => break,
                 changed = applied.changed() => {
                     if changed.is_err() {
                         break;
                     }
                 }
                 changed = metrics.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                changed = health_rx.changed() => {
                     if changed.is_err() {
                         break;
                     }
@@ -221,9 +287,14 @@ impl Broker {
                 }, if next_retry.is_some() => {}
             }
         }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        probe_task.abort();
+        let _ = probe_task.await;
     }
 
-    async fn schedule(
+    #[allow(clippy::too_many_arguments)]
+    fn schedule(
         &self,
         tasks: &mut JoinSet<(JobId, DriverReport)>,
         in_flight: &mut HashSet<JobId>,
@@ -231,6 +302,8 @@ impl Broker {
         retry_at: &mut HashMap<JobId, Instant>,
         current_term: u64,
         p_fail: f64,
+        cached_health: HealthSnapshot,
+        probe_notify: &Notify,
     ) {
         let now = Instant::now();
         let Ok(due) = self.ctx.store.with_state(|state| {
@@ -256,9 +329,6 @@ impl Broker {
         if due.is_empty() {
             return;
         }
-        for (job_id, _) in &due {
-            retry_at.remove(job_id);
-        }
         let selection = SelectionParams {
             bandwidth_bytes_per_ms: self.ctx.config.bandwidth_bytes_per_ms,
             broker_ms: self.ctx.config.broker_ms,
@@ -269,49 +339,69 @@ impl Broker {
             .config
             .max_concurrent_jobs
             .saturating_sub(inference_in_flight.len());
-        let healthy: Arc<[NonZeroU16]> = if inference_slots > 0
+        let needs_inference = inference_slots > 0
             && due
                 .iter()
-                .any(|(_, shell)| !matches!(shell.phase(), JobPhase::AwaitingAck(_)))
-        {
-            self.ctx
-                .pool
-                .healthy_workers(self.ctx.config.health_timeout)
-                .await
-                .into()
-        } else {
-            Arc::from(Vec::<NonZeroU16>::new())
-        };
+                .any(|(_, shell)| !matches!(shell.phase(), JobPhase::AwaitingAck(_)));
+        let healthy = needs_inference
+            .then(|| self.resolve_healthy(cached_health, now, probe_notify))
+            .flatten();
         for (job_id, shell) in due {
-            if !matches!(shell.phase(), JobPhase::AwaitingAck(_)) {
+            let job_healthy = if matches!(shell.phase(), JobPhase::AwaitingAck(_)) {
+                retry_at.remove(&job_id);
+                Arc::from(Vec::<NonZeroU16>::new())
+            } else {
                 if inference_slots == 0 {
                     continue;
                 }
-                if healthy.is_empty() {
+                let Some(workers) = healthy.as_ref() else {
+                    // Wait for the background health probe to publish its first result.
+                    continue;
+                };
+                retry_at.remove(&job_id);
+                if workers.is_empty() {
                     retry_at.insert(job_id, Instant::now() + self.ctx.config.retry_delay);
                     continue;
                 }
                 inference_slots -= 1;
                 inference_in_flight.insert(job_id.clone());
-            }
+                Arc::clone(workers)
+            };
             let ctx = Arc::clone(&self.ctx);
-            let healthy = Arc::clone(&healthy);
             in_flight.insert(job_id.clone());
             tasks.spawn(async move {
+                let job_id_for_log = job_id.clone();
                 let report = AssertUnwindSafe(run_job(
                     ctx,
                     job_id.clone(),
                     shell,
                     current_term,
                     selection,
-                    healthy,
+                    job_healthy,
                 ))
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| DriverReport::transient(Vec::new()));
+                .unwrap_or_else(|payload| {
+                    eprintln!(
+                        "broker task panicked for job {}: {}",
+                        job_id_for_log.get(),
+                        panic_message(payload.as_ref())
+                    );
+                    DriverReport::transient(Vec::new())
+                });
                 (job_id, report)
             });
         }
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
     }
 }
 
@@ -417,7 +507,9 @@ async fn run_inference_job(
     healthy: Arc<[NonZeroU16]>,
 ) -> DriverReport {
     let mut outcomes = Vec::new();
-    let Some((cut, workers, first, second)) = choose_plan(&ctx.cuts, healthy.as_ref(), selection)
+    let offset = ctx.next_worker.fetch_add(1, Ordering::Relaxed);
+    let Some((cut, workers, first, second)) =
+        choose_plan(&ctx.cuts, healthy.as_ref(), selection, offset)
     else {
         return DriverReport::transient(outcomes);
     };
@@ -429,8 +521,11 @@ async fn run_inference_job(
         return DriverReport::finished(outcomes);
     };
     crate::trace::claim_job(job_id.get(), u64::from(cut), selection.p_fail);
-    let Ok(payload) = load_photo(shell.path()).await else {
-        return finish_failure(&ctx, job_id, token, Failure::BadPath, outcomes).await;
+    let payload = match load_photo_with_retry(&ctx, &job_id, shell.path()).await {
+        Ok(payload) => payload,
+        Err(failure) => {
+            return finish_job(&ctx, job_id, token, Outcome::Failure(failure), outcomes).await;
+        }
     };
     let outcome = run_inference(
         &ctx,
@@ -440,22 +535,53 @@ async fn run_inference_job(
         healthy.as_ref(),
         first,
         second,
-        &payload,
+        payload,
         &mut outcomes,
     )
     .await;
-    match outcome {
-        Ok(result) => finish_success(&ctx, job_id, token, result, outcomes).await,
-        Err(failure) => finish_failure(&ctx, job_id, token, failure, outcomes).await,
+    let outcome = match outcome {
+        Ok(result) => Outcome::Success(result),
+        Err(failure) => Outcome::Failure(failure),
+    };
+    finish_job(&ctx, job_id, token, outcome, outcomes).await
+}
+
+async fn load_photo_with_retry(
+    ctx: &BrokerContext,
+    job_id: &JobId,
+    path: &Path,
+) -> Result<Vec<u8>, Failure> {
+    for attempt in 0..ctx.config.max_attempts {
+        match load_photo(path).await {
+            Ok(payload) => return Ok(payload),
+            Err(error) if error.is_retryable() => {
+                eprintln!(
+                    "transient photo load error for {} (attempt {}/{}): {error}",
+                    job_id.get(),
+                    attempt + 1,
+                    ctx.config.max_attempts
+                );
+                if attempt + 1 < ctx.config.max_attempts {
+                    sleep(ctx.config.retry_delay).await;
+                }
+            }
+            Err(_) => return Err(Failure::BadPath),
+        }
     }
+    Err(Failure::RetryExhausted)
 }
 
 fn choose_plan(
     cuts: &CutTable,
     healthy: &[NonZeroU16],
     selection: SelectionParams,
+    offset: usize,
 ) -> Option<(u32, Workers, NonZeroU16, Option<NonZeroU16>)> {
-    let first = *healthy.first()?;
+    if healthy.is_empty() {
+        return None;
+    }
+    let first_idx = offset % healthy.len();
+    let first = healthy[first_idx];
     if healthy.len() == 1 {
         return Some((0, Workers::new(Some(first), None), first, None));
     }
@@ -469,7 +595,7 @@ fn choose_plan(
     if cut == 0 {
         Some((0, Workers::new(Some(first), None), first, None))
     } else {
-        let second = healthy[1];
+        let second = healthy[(first_idx + 1) % healthy.len()];
         Some((
             cut,
             Workers::new(Some(first), Some(second)),
@@ -488,15 +614,29 @@ async fn claim_job(
     current_term: u64,
 ) -> Option<LeaseToken> {
     let log = Log::ClaimJob(claim);
+    let mut last_err: Option<String> = None;
     loop {
         if !ctx.raft.is_leader() {
             return None;
         }
-        if let Ok(response) = ctx.raft.client_write(log.clone()).await {
-            if matches!(response.data, Some(Ok(Reply::Transitioned))) {
-                return LeaseToken::try_from(response.log_id).ok();
+        match ctx.raft.client_write(log.clone()).await {
+            Ok(response) => {
+                if matches!(response.data, Some(Ok(Reply::Transitioned))) {
+                    return LeaseToken::try_from(response.log_id).ok();
+                }
+                return recover_lease(ctx, job_id, current_term, workers, cut_k);
             }
-            return recover_lease(ctx, job_id, current_term, workers, cut_k);
+            Err(RaftError::Fatal(error)) => {
+                eprintln!("claim_job fatal raft error for {}: {error}", job_id.get());
+                return None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if last_err.as_deref() != Some(message.as_str()) {
+                    eprintln!("claim_job write failed for {}: {message}", job_id.get());
+                    last_err = Some(message);
+                }
+            }
         }
         if let Some(token) = recover_lease(ctx, job_id, current_term, workers, cut_k) {
             return Some(token);
@@ -540,7 +680,7 @@ async fn run_inference(
     healthy: &[NonZeroU16],
     first: NonZeroU16,
     second: Option<NonZeroU16>,
-    payload: &[u8],
+    payload: Vec<u8>,
     outcomes: &mut Vec<bool>,
 ) -> Result<InferenceResult, Failure> {
     let request_id = u64::from(shell.request_id().get());
@@ -550,13 +690,11 @@ async fn run_inference(
             cut: 0,
             shape: INPUT_SHAPE.to_vec(),
             dtype: INPUT_DTYPE,
-            payload: payload.to_vec(),
+            payload,
             part: v1::Part::First as i32,
         };
-        let (response, _) = infer_part(
-            ctx, job_id, "full", healthy, first, None, &request, outcomes,
-        )
-        .await?;
+        let (response, _) =
+            infer_part(ctx, job_id, "full", healthy, first, None, request, outcomes).await?;
         return response.result.ok_or(Failure::InternalError);
     }
 
@@ -565,7 +703,7 @@ async fn run_inference(
         cut,
         shape: INPUT_SHAPE.to_vec(),
         dtype: INPUT_DTYPE,
-        payload: payload.to_vec(),
+        payload,
         part: v1::Part::First as i32,
     };
     let (activation, first_worker) = infer_part(
@@ -575,7 +713,7 @@ async fn run_inference(
         healthy,
         first,
         None,
-        &first_request,
+        first_request,
         outcomes,
     )
     .await?;
@@ -602,7 +740,7 @@ async fn run_inference(
         healthy,
         preferred_second,
         Some(first_worker),
-        &second_request,
+        second_request,
         outcomes,
     )
     .await?;
@@ -617,7 +755,7 @@ async fn infer_part(
     healthy: &[NonZeroU16],
     preferred: NonZeroU16,
     excluded: Option<NonZeroU16>,
-    request: &v1::InferRequest,
+    request: v1::InferRequest,
     outcomes: &mut Vec<bool>,
 ) -> Result<(ValidatedInferResponse, NonZeroU16), Failure> {
     let mut order = Vec::with_capacity(healthy.len());
@@ -633,15 +771,27 @@ async fn infer_part(
     if order.is_empty() {
         return Err(Failure::RetryExhausted);
     }
+    let payload_len = request.payload.len();
+    let mut pending_request = Some(request);
     for attempt in 0..ctx.config.max_attempts {
         let worker = order[attempt % order.len()];
         let Some(client) = ctx.pool.client(worker) else {
             outcomes.push(true);
             return Err(Failure::InternalError);
         };
+        let is_last = attempt + 1 >= ctx.config.max_attempts;
+        let current_request = if is_last {
+            pending_request.take()
+        } else {
+            pending_request.clone()
+        };
+        let Some(current_request) = current_request else {
+            outcomes.push(true);
+            return Err(Failure::InternalError);
+        };
         let started = Instant::now();
         let result = client
-            .infer(request.clone(), ctx.config.worker_timeout)
+            .infer(current_request, ctx.config.worker_timeout)
             .await;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         match result {
@@ -654,7 +804,7 @@ async fn infer_part(
                     worker.get(),
                     part,
                     "ok",
-                    request.payload.len(),
+                    payload_len,
                     transfer_us,
                     compute_us,
                 );
@@ -667,12 +817,16 @@ async fn infer_part(
                     worker.get(),
                     part,
                     "err",
-                    request.payload.len(),
+                    payload_len,
                     elapsed_us,
                     0,
                 );
                 if let Some(failure) = error.failure() {
                     return Err(failure);
+                }
+                // Back off only when cycling back to a worker already tried for this part.
+                if !is_last && attempt + 1 >= order.len() {
+                    sleep(ctx.config.retry_delay).await;
                 }
             }
         }
@@ -680,43 +834,39 @@ async fn infer_part(
     Err(Failure::RetryExhausted)
 }
 
-async fn finish_success(
+async fn finish_job(
     ctx: &BrokerContext,
     job_id: JobId,
     token: LeaseToken,
-    result: InferenceResult,
+    outcome: Outcome,
     outcomes: Vec<bool>,
 ) -> DriverReport {
     let job_id_str = job_id.get().to_owned();
-    let log = Log::CompleteJob(CompleteJob::new(job_id, token, result));
+    let (log, trace_outcome, trace_reason) = match outcome {
+        Outcome::Success(result) => (
+            Log::CompleteJob(CompleteJob::new(job_id, token, result)),
+            "complete",
+            None,
+        ),
+        Outcome::Failure(failure) => {
+            let reason = failure.to_string();
+            (
+                Log::FailJob(FailJob::new(job_id, token, failure)),
+                "fail",
+                Some(reason),
+            )
+        }
+    };
     let Some(response) = write_committed(ctx, log).await else {
         return DriverReport::transient(outcomes);
     };
     match response.data {
-        Some(Ok(Reply::Transitioned | Reply::Duplicate | Reply::Created) | Err(_)) => {
-            crate::trace::job_finished(&job_id_str, "complete", None);
+        Some(Ok(Reply::Transitioned | Reply::Duplicate | Reply::Created)) => {
+            crate::trace::job_finished(&job_id_str, trace_outcome, trace_reason.as_deref());
             DriverReport::finished(outcomes)
         }
-        None => DriverReport::transient(outcomes),
-    }
-}
-
-async fn finish_failure(
-    ctx: &BrokerContext,
-    job_id: JobId,
-    token: LeaseToken,
-    failure: Failure,
-    outcomes: Vec<bool>,
-) -> DriverReport {
-    let job_id_str = job_id.get().to_owned();
-    let reason = failure.to_string();
-    let log = Log::FailJob(FailJob::new(job_id, token, failure));
-    let Some(response) = write_committed(ctx, log).await else {
-        return DriverReport::transient(outcomes);
-    };
-    match response.data {
-        Some(Ok(Reply::Transitioned | Reply::Duplicate | Reply::Created) | Err(_)) => {
-            crate::trace::job_finished(&job_id_str, "fail", Some(&reason));
+        Some(Err(apply_error)) => {
+            eprintln!("commit rejected for job {job_id_str}: {apply_error}");
             DriverReport::finished(outcomes)
         }
         None => DriverReport::transient(outcomes),
@@ -798,12 +948,26 @@ async fn deliver_and_ack(
 }
 
 async fn write_committed(ctx: &BrokerContext, log: Log) -> Option<ClientWriteResponse<TypeConfig>> {
+    let job_id = log.job_id().get().to_owned();
+    let kind = log.kind();
+    let mut last_err: Option<String> = None;
     loop {
         if !ctx.raft.is_leader() {
             return None;
         }
-        if let Ok(response) = ctx.raft.client_write(log.clone()).await {
-            return Some(response);
+        match ctx.raft.client_write(log.clone()).await {
+            Ok(response) => return Some(response),
+            Err(RaftError::Fatal(error)) => {
+                eprintln!("{kind} fatal raft error for {job_id}: {error}");
+                return None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if last_err.as_deref() != Some(message.as_str()) {
+                    eprintln!("{kind} write failed for {job_id}: {message}");
+                    last_err = Some(message);
+                }
+            }
         }
         if !ctx.raft.is_leader() {
             return None;
@@ -892,5 +1056,39 @@ mod tests {
             }),
             Err(BrokerError::InvalidConfig)
         );
+    }
+
+    #[test]
+    fn choose_plan_rotates_workers_round_robin() {
+        let table = CutTable::parse_csv(
+            "k,t_first_ms,t_second_ms,t_total_ms,d_bytes\n\
+             0,0.0,1.6,1.6,600000\n\
+             1,0.5,1.0,1.5,100000\n",
+        )
+        .expect("cut table");
+        let selection = SelectionParams {
+            bandwidth_bytes_per_ms: 100_000_000.0,
+            broker_ms: 0.0,
+            p_fail: 0.05,
+        };
+        let w1 = NonZeroU16::new(1).expect("w1");
+        let w2 = NonZeroU16::new(2).expect("w2");
+        let w3 = NonZeroU16::new(3).expect("w3");
+        let healthy = [w1, w2, w3];
+
+        let (_, _, f0, s0) = choose_plan(&table, &healthy, selection, 0).expect("plan 0");
+        let (_, _, f1, s1) = choose_plan(&table, &healthy, selection, 1).expect("plan 1");
+        let (_, _, f2, s2) = choose_plan(&table, &healthy, selection, 2).expect("plan 2");
+        assert_eq!((f0, s0), (w1, Some(w2)));
+        assert_eq!((f1, s1), (w2, Some(w3)));
+        assert_eq!((f2, s2), (w3, Some(w1)));
+        assert!(choose_plan(&table, &[], selection, 0).is_none());
+    }
+
+    #[test]
+    fn panic_message_extracts_str_and_string_payloads() {
+        assert_eq!(panic_message(&"boom"), "boom");
+        assert_eq!(panic_message(&String::from("owned boom")), "owned boom");
+        assert_eq!(panic_message(&42u32), "non-string panic payload");
     }
 }
